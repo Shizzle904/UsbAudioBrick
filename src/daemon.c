@@ -1,0 +1,554 @@
+#define _GNU_SOURCE
+
+#include "eq_common.h"
+#include "cJSON.h"
+
+#include <alloca.h>
+#include <alsa/asoundlib.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_running = 1;
+static char g_appdir[256] = "/mnt/SDCARD/Apps/UsbAudio";
+
+static void on_sig(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static void log_msg(const char *fmt, ...) {
+    struct stat st;
+    if (stat(USBEQ_DAEMON_LOG, &st) == 0 && st.st_size > 131072) {
+        FILE *fp = fopen(USBEQ_DAEMON_LOG, "w");
+        if (fp) fclose(fp);
+    }
+    FILE *fp = fopen(USBEQ_DAEMON_LOG, "a");
+    if (!fp) return;
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char tbuf[32];
+    strftime(tbuf, sizeof(tbuf), "%m-%d %H:%M:%S", &tm_now);
+    fprintf(fp, "[%s] ", tbuf);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+    fputc('\n', fp);
+    fclose(fp);
+}
+
+static int read_self_rss_kb(void) {
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (!fp) return 0;
+    char line[128];
+    int rss = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            rss = atoi(line + 6);
+            break;
+        }
+    }
+    fclose(fp);
+    return rss;
+}
+
+static int write_pid_file(void) {
+    FILE *fp = fopen(USBEQ_DAEMON_PID, "w");
+    if (!fp) return -1;
+    fprintf(fp, "%d\n", (int)getpid());
+    fclose(fp);
+    return 0;
+}
+
+/* TrimUI Brick card 0 digital volume bijection:
+ * vol 0 -> 63; vol 1..20 -> (20 - vol) * 38 / 20
+ */
+static int map_card0_raw_to_vol(long raw) {
+    static const int table[21] = {
+        63, 36, 34, 32, 30, 28, 26, 24, 22, 20,
+        19, 17, 15, 13, 11,  9,  7,  5,  3,  1, 0
+    };
+    int best_vol = 0;
+    long best_diff = 100000;
+    for (int v = 0; v <= 20; v++) {
+        long d = raw - table[v];
+        if (d < 0) d = -d;
+        if (d < best_diff) {
+            best_diff = d;
+            best_vol = v;
+        }
+    }
+    return best_vol;
+}
+
+static int open_card0_ctl(snd_ctl_t **out_ctl, unsigned int *out_numid) {
+    snd_ctl_t *ctl = NULL;
+    if (snd_ctl_open(&ctl, "hw:0", SND_CTL_NONBLOCK) < 0) return -1;
+    snd_ctl_subscribe_events(ctl, 1);
+
+    snd_ctl_elem_list_t *list;
+    snd_ctl_elem_list_alloca(&list);
+    if (snd_ctl_elem_list(ctl, list) < 0) {
+        snd_ctl_close(ctl);
+        return -1;
+    }
+    unsigned int count = snd_ctl_elem_list_get_count(list);
+    unsigned int found_numid = 0;
+    if (count > 0 && snd_ctl_elem_list_alloc_space(list, count) == 0) {
+        if (snd_ctl_elem_list(ctl, list) >= 0) {
+            for (unsigned int i = 0; i < count; i++) {
+                const char *nm = snd_ctl_elem_list_get_name(list, i);
+                if (nm && strcmp(nm, "digital volume") == 0) {
+                    found_numid = snd_ctl_elem_list_get_numid(list, i);
+                    break;
+                }
+            }
+        }
+        snd_ctl_elem_list_free_space(list);
+    }
+    if (found_numid == 0) found_numid = 4; /* fallback known numid */
+    *out_ctl = ctl;
+    *out_numid = found_numid;
+    return 0;
+}
+
+static int read_card0_sys_vol(snd_ctl_t *ctl, unsigned int numid, int *out_vol) {
+    if (!ctl) return -1;
+    snd_ctl_elem_id_t *id;
+    snd_ctl_elem_value_t *val;
+    snd_ctl_elem_id_alloca(&id);
+    snd_ctl_elem_value_alloca(&val);
+    snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
+    snd_ctl_elem_id_set_numid(id, numid);
+    snd_ctl_elem_value_set_id(val, id);
+    if (snd_ctl_elem_read(ctl, val) < 0) return -1;
+    long raw = snd_ctl_elem_value_get_integer(val, 0);
+    *out_vol = map_card0_raw_to_vol(raw);
+    return 0;
+}
+
+static int find_usb_card_index(void) {
+    for (int idx = 1; idx < 8; idx++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/snd/controlC%d", idx);
+        if (access(path, F_OK) == 0) return idx;
+    }
+    return -1;
+}
+
+static void get_card_name(int card_idx, char *buf, size_t sz) {
+    char *longname = NULL;
+    if (snd_card_get_longname(card_idx, &longname) == 0 && longname) {
+        snprintf(buf, sz, "%s", longname);
+        free(longname);
+        return;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/asound/card%d/id", card_idx);
+    FILE *fp = fopen(path, "r");
+    if (fp) {
+        if (fgets(buf, (int)sz, fp)) {
+            size_t l = strlen(buf);
+            while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = '\0';
+        }
+        fclose(fp);
+        return;
+    }
+    snprintf(buf, sz, "USB Audio Card %d", card_idx);
+}
+
+typedef struct {
+    int   connected;
+    int   card_idx;
+    char  card_name[128];
+    char  mixer_name[64];
+    long  hw_min;
+    long  hw_max;
+    long  hw_cur;
+    double db_min;
+    double db_max;
+    double db_cur;
+    int   has_hw_vol;
+    int   has_hw_db;
+    int   sw_vol_fallback;
+    int   sys_vol;
+    int   muted;
+    int   vol_curve;
+} DaemonState;
+
+static int score_selem_name(const char *nm) {
+    static const char *const prio[] = {
+        "PCM", "Headphone", "Speaker", "Master", "Headset", "DAC", "Digital", "Line"
+    };
+    if (!nm) return 100;
+    for (size_t i = 0; i < sizeof(prio) / sizeof(prio[0]); i++) {
+        if (strcasecmp(nm, prio[i]) == 0) return (int)i;
+    }
+    for (size_t i = 0; i < sizeof(prio) / sizeof(prio[0]); i++) {
+        if (strstr(nm, prio[i]) != NULL) return (int)(i + 20);
+    }
+    return 50;
+}
+
+static int apply_usb_card_volume(int card_idx, int sys_vol, int muted, int vol_curve, DaemonState *st) {
+    char hw_dev[32];
+    snprintf(hw_dev, sizeof(hw_dev), "hw:%d", card_idx);
+
+    st->connected = 1;
+    st->card_idx = card_idx;
+    st->sys_vol = sys_vol;
+    st->muted = muted;
+    st->vol_curve = vol_curve;
+    get_card_name(card_idx, st->card_name, sizeof(st->card_name));
+
+    snd_mixer_t *mixer = NULL;
+    if (snd_mixer_open(&mixer, 0) < 0) return -1;
+    if (snd_mixer_attach(mixer, hw_dev) < 0) {
+        snd_mixer_close(mixer);
+        return -1;
+    }
+    if (snd_mixer_selem_register(mixer, NULL, NULL) < 0 ||
+        snd_mixer_load(mixer) < 0) {
+        snd_mixer_close(mixer);
+        return -1;
+    }
+
+    snd_mixer_elem_t *best_vol = NULL;
+    int best_score = 999;
+    snd_mixer_elem_t *sw_elem = NULL;
+
+    for (snd_mixer_elem_t *el = snd_mixer_first_elem(mixer); el; el = snd_mixer_elem_next(el)) {
+        if (snd_mixer_selem_has_playback_volume(el)) {
+            int sc = score_selem_name(snd_mixer_selem_get_name(el));
+            if (sc < best_score) {
+                best_score = sc;
+                best_vol = el;
+            }
+        }
+        if (snd_mixer_selem_has_playback_switch(el)) {
+            if (!sw_elem || strcasecmp(snd_mixer_selem_get_name(el), "PCM") == 0 ||
+                strcasecmp(snd_mixer_selem_get_name(el), "Headphone") == 0) {
+                sw_elem = el;
+            }
+        }
+    }
+
+    if (best_vol) {
+        snprintf(st->mixer_name, sizeof(st->mixer_name), "%s", snd_mixer_selem_get_name(best_vol));
+        long pmin = 0, pmax = 0;
+        snd_mixer_selem_get_playback_volume_range(best_vol, &pmin, &pmax);
+        st->hw_min = pmin;
+        st->hw_max = pmax;
+        st->has_hw_vol = (pmax > pmin) ? 1 : 0;
+
+        long dmin = 0, dmax = 0;
+        int has_db = (snd_mixer_selem_get_playback_dB_range(best_vol, &dmin, &dmax) == 0 && dmax > dmin);
+        st->has_hw_db = has_db;
+        if (has_db) {
+            st->db_min = (double)dmin / 100.0;
+            st->db_max = (double)dmax / 100.0;
+        } else {
+            st->db_min = -60.0;
+            st->db_max = 0.0;
+        }
+
+        if (muted || sys_vol <= 0) {
+            if (sw_elem) snd_mixer_selem_set_playback_switch_all(sw_elem, 0);
+            if (st->has_hw_vol) snd_mixer_selem_set_playback_volume_all(best_vol, pmin);
+            st->hw_cur = pmin;
+            st->db_cur = st->db_min;
+        } else {
+            if (sw_elem) snd_mixer_selem_set_playback_switch_all(sw_elem, 1);
+
+            if (vol_curve != VOL_CURVE_LINEAR && has_db && st->has_hw_vol) {
+                double target_db;
+                if (vol_curve == VOL_CURVE_MATCH_SPEAKER) {
+                    double lo_db = -45.0;
+                    double hi_db = st->db_max;
+                    if (lo_db < st->db_min) lo_db = st->db_min;
+                    if (lo_db > hi_db) lo_db = st->db_min;
+                    target_db = lo_db + ((double)(sys_vol - 1) / 19.0) * (hi_db - lo_db);
+                } else {
+                    target_db = st->db_min + ((double)(sys_vol - 1) / 19.0) * (st->db_max - st->db_min);
+                }
+                long target_mb = (long)llround(target_db * 100.0);
+                if (target_mb < dmin) target_mb = dmin;
+                if (target_mb > dmax) target_mb = dmax;
+                snd_mixer_selem_set_playback_dB_all(best_vol, target_mb, 0);
+            } else if (st->has_hw_vol) {
+                long raw = pmin + (pmax - pmin) * sys_vol / 20;
+                snd_mixer_selem_set_playback_volume_all(best_vol, raw);
+            }
+
+            long cur_v = pmin;
+            snd_mixer_selem_get_playback_volume(best_vol, SND_MIXER_SCHN_FRONT_LEFT, &cur_v);
+            st->hw_cur = cur_v;
+            long cur_db = 0;
+            if (has_db && snd_mixer_selem_get_playback_dB(best_vol, SND_MIXER_SCHN_FRONT_LEFT, &cur_db) == 0) {
+                st->db_cur = (double)cur_db / 100.0;
+            } else if (pmax > pmin) {
+                st->db_cur = st->db_min + ((double)(cur_v - pmin) / (double)(pmax - pmin)) * (st->db_max - st->db_min);
+            }
+        }
+        st->sw_vol_fallback = 0;
+        eq_shm_set_sw_vol(0, 1.0f);
+    } else {
+        /* Fallback: USB DAC has no hardware playback volume control */
+        snprintf(st->mixer_name, sizeof(st->mixer_name), "Software Fallback");
+        st->has_hw_vol = 0;
+        st->has_hw_db = 0;
+        st->sw_vol_fallback = 1;
+        st->hw_min = 0;
+        st->hw_max = 100;
+        st->db_min = -45.0;
+        st->db_max = 0.0;
+        if (sw_elem) snd_mixer_selem_set_playback_switch_all(sw_elem, (muted || sys_vol <= 0) ? 0 : 1);
+        float gain = 0.0f;
+        if (!muted && sys_vol > 0) {
+            double db = -45.0 + ((double)(sys_vol - 1) / 19.0) * 45.0;
+            gain = (float)pow(10.0, db / 20.0);
+            st->db_cur = db;
+            st->hw_cur = sys_vol * 5;
+        } else {
+            st->db_cur = -60.0;
+            st->hw_cur = 0;
+        }
+        eq_shm_set_sw_vol(1, gain);
+    }
+
+    snd_mixer_close(mixer);
+    return 0;
+}
+
+static int file_contains_marker(const char *path, const char *marker) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strstr(line, marker)) { found = 1; break; }
+    }
+    fclose(fp);
+    return found;
+}
+
+static void write_state_json(const DaemonState *st) {
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "daemon_pid", (int)getpid());
+    cJSON_AddNumberToObject(root, "rss_kb", read_self_rss_kb());
+    cJSON_AddBoolToObject(root, "connected", st->connected ? 1 : 0);
+    cJSON_AddNumberToObject(root, "card_index", st->card_idx);
+    cJSON_AddStringToObject(root, "card_name", st->card_name);
+    cJSON_AddStringToObject(root, "mixer_name", st->mixer_name);
+    cJSON_AddNumberToObject(root, "hw_min", (double)st->hw_min);
+    cJSON_AddNumberToObject(root, "hw_max", (double)st->hw_max);
+    cJSON_AddNumberToObject(root, "hw_cur", (double)st->hw_cur);
+    cJSON_AddNumberToObject(root, "db_min", st->db_min);
+    cJSON_AddNumberToObject(root, "db_max", st->db_max);
+    cJSON_AddNumberToObject(root, "db_cur", st->db_cur);
+    cJSON_AddNumberToObject(root, "sys_vol", st->sys_vol);
+    cJSON_AddBoolToObject(root, "muted", st->muted ? 1 : 0);
+    cJSON_AddNumberToObject(root, "vol_curve", st->vol_curve);
+    cJSON_AddBoolToObject(root, "sw_vol_fallback", st->sw_vol_fallback ? 1 : 0);
+    cJSON_AddBoolToObject(root, "eq_plugin_installed", access(USBEQ_PLUGIN_DST, F_OK) == 0 ? 1 : 0);
+    cJSON_AddBoolToObject(root, "asound_hooked", file_contains_marker("/etc/asound.conf", "BEGIN USBAUDIO_EQ") ? 1 : 0);
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!out) return;
+
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", USBEQ_STATE_PATH);
+    FILE *fp = fopen(tmp, "wb");
+    if (fp) {
+        fputs(out, fp);
+        fputc('\n', fp);
+        fflush(fp);
+        fclose(fp);
+        rename(tmp, USBEQ_STATE_PATH);
+    }
+    free(out);
+}
+
+static void load_settings_and_push_shm(UsbAudioSettings *cfg) {
+    char spath[320];
+    snprintf(spath, sizeof(spath), "%s/settings.json", g_appdir);
+    eq_load_settings_json(spath, cfg);
+    UsbEqShm shm;
+    eq_settings_to_shm(cfg, &shm);
+    eq_shm_write(&shm, 1);
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--appdir") == 0) {
+            snprintf(g_appdir, sizeof(g_appdir), "%s", argv[i + 1]);
+        }
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, on_sig);
+    signal(SIGINT, on_sig);
+
+    write_pid_file();
+    log_msg("usbaudio_daemon starting (pid=%d, appdir=%s)", (int)getpid(), g_appdir);
+
+    UsbAudioSettings cfg;
+    load_settings_and_push_shm(&cfg);
+
+    snd_ctl_t *ctl0 = NULL;
+    unsigned int numid0 = 4;
+    if (open_card0_ctl(&ctl0, &numid0) < 0) {
+        log_msg("WARN: failed to open hw:0 ctl, will retry");
+    } else {
+        log_msg("Opened hw:0 ctl (digital volume numid=%u)", numid0);
+    }
+
+    int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd_snd = -1, wd_sys = -1, wd_tmp = -1;
+    if (inotify_fd >= 0) {
+        wd_snd = inotify_add_watch(inotify_fd, "/dev/snd", IN_CREATE | IN_DELETE);
+        mkdir("/tmp/system", 0755);
+        wd_sys = inotify_add_watch(inotify_fd, "/tmp/system", IN_CREATE | IN_DELETE | IN_MOVED_TO);
+        wd_tmp = inotify_add_watch(inotify_fd, "/tmp", IN_CREATE | IN_MOVED_TO);
+    }
+
+    DaemonState st;
+    memset(&st, 0, sizeof(st));
+    st.card_idx = -1;
+
+    int last_vol = -1;
+    int last_muted = -1;
+    int last_card = -2;
+    int force_sync = 1;
+
+    while (g_running) {
+        if (!ctl0) open_card0_ctl(&ctl0, &numid0);
+
+        if (access(USBEQ_RELOAD_FLAG, F_OK) == 0) {
+            unlink(USBEQ_RELOAD_FLAG);
+            load_settings_and_push_shm(&cfg);
+            force_sync = 1;
+            log_msg("Reloaded settings (curve=%d, eq=%d)", cfg.vol_curve, cfg.eq_enabled);
+        }
+
+        int sys_vol = (last_vol >= 0) ? last_vol : 7;
+        if (ctl0) read_card0_sys_vol(ctl0, numid0, &sys_vol);
+        int muted = (access("/tmp/system/muted", F_OK) == 0) || (sys_vol <= 0);
+        int card_idx = find_usb_card_index();
+
+        if (force_sync || sys_vol != last_vol || muted != last_muted || card_idx != last_card) {
+            force_sync = 0;
+            if (card_idx >= 1) {
+                if (card_idx != last_card) {
+                    usleep(80000); /* allow USB audio mixer node to settle */
+                }
+                int rc = apply_usb_card_volume(card_idx, sys_vol, muted, cfg.vol_curve, &st);
+                if (rc != 0) {
+                    usleep(120000);
+                    rc = apply_usb_card_volume(card_idx, sys_vol, muted, cfg.vol_curve, &st);
+                }
+                if (rc == 0) {
+                    if (card_idx != last_card) {
+                        log_msg("Connected USB audio card %d (%s), mixer='%s' [%ld..%ld]",
+                                card_idx, st.card_name, st.mixer_name, st.hw_min, st.hw_max);
+                    }
+                    log_msg("Sync vol=%d/20 muted=%d -> hw=%ld (%.1f dB)",
+                            sys_vol, muted, st.hw_cur, st.db_cur);
+                } else {
+                    log_msg("WARN: failed to apply volume on card %d", card_idx);
+                }
+            } else {
+                if (last_card >= 1) {
+                    log_msg("USB audio card %d disconnected", last_card);
+                }
+                memset(&st, 0, sizeof(st));
+                st.card_idx = -1;
+                st.sys_vol = sys_vol;
+                st.muted = muted;
+                st.vol_curve = cfg.vol_curve;
+                eq_shm_set_sw_vol(0, 1.0f);
+            }
+            last_vol = sys_vol;
+            last_muted = muted;
+            last_card = card_idx;
+            write_state_json(&st);
+        }
+
+        /* Build pollfd list */
+        struct pollfd fds[8];
+        nfds_t nfds = 0;
+        int ctl_nfds = 0;
+        if (ctl0) {
+            ctl_nfds = snd_ctl_poll_descriptors_count(ctl0);
+            if (ctl_nfds > 0 && ctl_nfds <= 6) {
+                ctl_nfds = snd_ctl_poll_descriptors(ctl0, fds, (unsigned int)ctl_nfds);
+                if (ctl_nfds > 0) nfds = (nfds_t)ctl_nfds;
+            }
+        }
+        int ino_slot = -1;
+        if (inotify_fd >= 0 && nfds < 8) {
+            ino_slot = (int)nfds;
+            fds[nfds].fd = inotify_fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int pr = poll(fds, nfds, 500);
+        if (pr > 0) {
+            if (ctl0 && ctl_nfds > 0) {
+                unsigned short rev = 0;
+                snd_ctl_poll_descriptors_revents(ctl0, fds, (unsigned int)ctl_nfds, &rev);
+                if (rev & POLLIN) {
+                    snd_ctl_event_t *ev;
+                    snd_ctl_event_alloca(&ev);
+                    while (snd_ctl_read(ctl0, ev) > 0) {
+                        /* drained */
+                    }
+                }
+            }
+            if (ino_slot >= 0 && (fds[ino_slot].revents & POLLIN)) {
+                char ibuf[1024];
+                ssize_t n;
+                while ((n = read(inotify_fd, ibuf, sizeof(ibuf))) > 0) {
+                    ssize_t off = 0;
+                    while (off < n) {
+                        struct inotify_event *ie = (struct inotify_event *)(ibuf + off);
+                        if (ie->wd == wd_tmp && ie->len > 0) {
+                            if (strcmp(ie->name, "usbaudio_reload") == 0) {
+                                force_sync = 1;
+                            } else if (strcmp(ie->name, "system") == 0 && wd_sys < 0) {
+                                wd_sys = inotify_add_watch(inotify_fd, "/tmp/system",
+                                                           IN_CREATE | IN_DELETE | IN_MOVED_TO);
+                            }
+                        } else if (ie->wd == wd_snd || ie->wd == wd_sys) {
+                            force_sync = 1;
+                        }
+                        off += (ssize_t)(sizeof(struct inotify_event) + ie->len);
+                    }
+                }
+            }
+        }
+    }
+
+    if (ctl0) snd_ctl_close(ctl0);
+    if (inotify_fd >= 0) close(inotify_fd);
+    unlink(USBEQ_DAEMON_PID);
+    log_msg("usbaudio_daemon stopped");
+    return 0;
+}

@@ -1,0 +1,8 @@
+{
+  "label": "USB Audio EQ",
+  "label.ch.lang": "Type-C 音频与EQ",
+  "icon": "icon.png",
+  "iconsel": "icon.png",
+  "launch": "launch.sh",
+  "description": "Type-C headset volume sync & 10-band PEQ/GEQ"
+}
