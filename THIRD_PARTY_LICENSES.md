@@ -36,7 +36,7 @@ These libraries are **not** bundled in this repository or release package; the c
 ### 4. alsa-lib (`libasound`)
 - **Usage**: ALSA mixer/control event monitoring (`usbaudio_daemon`) and `snd_pcm_extplug` PCM plugin interface (`libasound_module_pcm_usbeq.so`) via `-lasound`.
 - **License**: **GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)**
-- **Upstream**: https://www.alsa-project.org/
+- **Upstream**: https://github.com/alsa-project/alsa-lib
 
 ---
 
@@ -52,7 +52,7 @@ These libraries are **not** bundled in this repository or release package; the c
 ## Architecture & Algorithm References
 
 ### 6. Ponjen/Vibe
-- **Repository**: https://github.com/Ponjen/Vibe
+- **Repository**: https://github.com/Ponjen/Vibe-A-Vibecoded-Music-Player-for-the-TrimUI-Brick
 - **Reference**: UI rendering, Trimui Brick platform input/brightness/CPU handling, and Stock OS app launch structure reference.
 
 ### 7. hugorosario/BrickTools

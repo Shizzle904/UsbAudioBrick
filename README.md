@@ -6,6 +6,14 @@
 
 ---
 
+## 📸 界面预览
+
+| 状态控制 | 10 段 EQ 频响曲线 |
+| :---: | :---: |
+| ![状态控制](docs/preview_ctrl.png) | ![10 段 EQ 频响曲线](docs/preview_eq.png) |
+
+---
+
 ## 核心特性
 
 ### 1. Type-C / USB DAC 事件驱动音量同步
@@ -122,7 +130,7 @@ docker run --rm -v "$PWD:/work" ghcr.io/loveretro/tg5040-toolchain:latest bash /
 - **SDL2 & SDL2_ttf** — zlib License（运行时动态链接系统库）
 - **alsa-lib (`libasound`)** — LGPL-2.1-or-later（运行时动态链接系统库）
 - **[LoveRetro/tg5040-toolchain](https://github.com/LoveRetro/tg5040-toolchain)** — 构建期交叉编译容器环境
-- **[Ponjen/Vibe](https://github.com/Ponjen/Vibe)** — UI 绘制、设备输入与启动架构参考
+- **[Ponjen/Vibe](https://github.com/Ponjen/Vibe-A-Vibecoded-Music-Player-for-the-TrimUI-Brick)** — UI 绘制、设备输入与启动架构参考
 - **[hugorosario/BrickTools](https://github.com/hugorosario/BrickTools)** — Stock OS 系统路径与后台服务共存参考
 - **RBJ Audio EQ Cookbook** & **Paul Kellet Pink Noise Filter** — Biquad EQ 系数与粉噪滤波算法
 
