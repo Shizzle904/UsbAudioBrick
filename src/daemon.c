@@ -171,6 +171,8 @@ static void get_card_name(int card_idx, char *buf, size_t sz) {
     snprintf(buf, sz, "USB Audio Card %d", card_idx);
 }
 
+#define MAX_SUPPORTED_RATES 16
+
 typedef struct {
     int   connected;
     int   card_idx;
@@ -188,7 +190,79 @@ typedef struct {
     int   sys_vol;
     int   muted;
     int   vol_curve;
+    int   supported_rates[MAX_SUPPORTED_RATES];
+    int   num_supported_rates;
 } DaemonState;
+
+static void add_unique_rate(int *rates, int *count, int max_rates, int r) {
+    if (r < 8000 || r > 384000) return;
+    for (int i = 0; i < *count; i++) {
+        if (rates[i] == r) return;
+    }
+    if (*count < max_rates) {
+        rates[(*count)++] = r;
+    }
+}
+
+static void parse_usb_supported_rates(int card_idx, int *rates, int *out_count, int max_rates) {
+    *out_count = 0;
+    if (card_idx < 1) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/asound/card%d/stream0", card_idx);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+
+    char line[256];
+    int in_playback = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "Playback:", 9) == 0) {
+            in_playback = 1;
+            continue;
+        }
+        if (strncmp(line, "Capture:", 8) == 0) {
+            in_playback = 0;
+            continue;
+        }
+        if (!in_playback) continue;
+
+        char *p = strstr(line, "Rates:");
+        if (!p) continue;
+        p += 6;
+        if (strstr(p, "continuous")) {
+            long lo = 0, hi = 0;
+            if (sscanf(p, " %ld - %ld", &lo, &hi) == 2 && hi >= lo) {
+                static const int std_rates[] = { 44100, 48000, 88200, 96000, 176400, 192000 };
+                for (size_t i = 0; i < sizeof(std_rates) / sizeof(std_rates[0]); i++) {
+                    if (std_rates[i] >= lo && std_rates[i] <= hi) {
+                        add_unique_rate(rates, out_count, max_rates, std_rates[i]);
+                    }
+                }
+            }
+        } else {
+            while (*p) {
+                while (*p && (*p < '0' || *p > '9')) p++;
+                if (!*p) break;
+                char *endp = NULL;
+                long v = strtol(p, &endp, 10);
+                if (endp == p) break;
+                add_unique_rate(rates, out_count, max_rates, (int)v);
+                p = endp;
+            }
+        }
+    }
+    fclose(fp);
+
+    /* Sort ascending */
+    for (int i = 0; i < *out_count; i++) {
+        for (int j = i + 1; j < *out_count; j++) {
+            if (rates[j] < rates[i]) {
+                int tmp = rates[i];
+                rates[i] = rates[j];
+                rates[j] = tmp;
+            }
+        }
+    }
+}
 
 static int score_selem_name(const char *nm) {
     static const char *const prio[] = {
@@ -366,6 +440,12 @@ static void write_state_json(const DaemonState *st) {
     cJSON_AddBoolToObject(root, "sw_vol_fallback", st->sw_vol_fallback ? 1 : 0);
     cJSON_AddBoolToObject(root, "eq_plugin_installed", access(USBEQ_PLUGIN_DST, F_OK) == 0 ? 1 : 0);
     cJSON_AddBoolToObject(root, "asound_hooked", file_contains_marker("/etc/asound.conf", "BEGIN USBAUDIO_EQ") ? 1 : 0);
+    cJSON_AddStringToObject(root, "appdir", g_appdir);
+    cJSON *rates_arr = cJSON_CreateArray();
+    for (int i = 0; i < st->num_supported_rates; i++) {
+        cJSON_AddItemToArray(rates_arr, cJSON_CreateNumber(st->supported_rates[i]));
+    }
+    cJSON_AddItemToObject(root, "supported_rates", rates_arr);
 
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -463,9 +543,14 @@ int main(int argc, char **argv) {
                     rc = apply_usb_card_volume(card_idx, sys_vol, muted, cfg.vol_curve, &st);
                 }
                 if (rc == 0) {
+                    if (card_idx != last_card || st.num_supported_rates == 0) {
+                        parse_usb_supported_rates(card_idx, st.supported_rates,
+                                                  &st.num_supported_rates, MAX_SUPPORTED_RATES);
+                    }
                     if (card_idx != last_card) {
-                        log_msg("Connected USB audio card %d (%s), mixer='%s' [%ld..%ld]",
-                                card_idx, st.card_name, st.mixer_name, st.hw_min, st.hw_max);
+                        log_msg("Connected USB audio card %d (%s), mixer='%s' [%ld..%ld], rates=%d",
+                                card_idx, st.card_name, st.mixer_name, st.hw_min, st.hw_max,
+                                st.num_supported_rates);
                     }
                     log_msg("Sync vol=%d/20 muted=%d -> hw=%ld (%.1f dB)",
                             sys_vol, muted, st.hw_cur, st.db_cur);

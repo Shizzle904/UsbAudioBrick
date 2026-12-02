@@ -95,6 +95,40 @@ pcm.!hw {
         subdevice $SUBDEV
     }
 }
+pcm.!plughw {
+    @args [ CARD DEV SUBDEV ]
+    @args.CARD {
+        type string
+        default {
+            @func getenv
+            vars [ ALSA_PCM_CARD ALSA_CARD ]
+            default { @func refer name defaults.pcm.card }
+        }
+    }
+    @args.DEV {
+        type integer
+        default {
+            @func igetenv
+            vars [ ALSA_PCM_DEVICE ]
+            default { @func refer name defaults.pcm.device }
+        }
+    }
+    @args.SUBDEV {
+        type integer
+        default { @func refer name defaults.pcm.subdevice }
+    }
+    type plug
+    slave.pcm {
+        type usbeq
+        card $CARD
+        slave.pcm {
+            type hw
+            card $CARD
+            device $DEV
+            subdevice $SUBDEV
+        }
+    }
+}
 # END USBAUDIO_EQ
 EOF
     mv -f "${ASOUND}.tmp" "$ASOUND"

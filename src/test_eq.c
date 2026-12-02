@@ -122,10 +122,38 @@ static void test_json_roundtrip(void) {
     printf("[pass] test_json_roundtrip\n");
 }
 
+static void test_auto_preamp_sample_rates(void) {
+    UsbAudioSettings s;
+    eq_settings_default(&s);
+    s.auto_preamp = 1;
+    s.bands[9].type = EQ_TYPE_HS;
+    s.bands[9].freq_hz = 12000.0f;
+    s.bands[9].gain_db = 8.0f;
+    s.bands[9].q = 0.707f;
+
+    UsbEqShm shm;
+    eq_settings_to_shm(&s, &shm);
+
+    static const double srs[] = { 44100.0, 48000.0, 96000.0 };
+    for (size_t k = 0; k < 3; k++) {
+        double sr = srs[k];
+        float pa = eq_compute_effective_preamp_db_sr(&shm, sr);
+        assert(pa < -5.0f && pa >= -15.0f);
+        for (int i = 0; i < 60; i++) {
+            double f = 20.0 * pow(1000.0, (double)i / 59.0);
+            if (f > 0.48 * sr) break;
+            double db = eq_eval_response_db(&shm, f, sr);
+            assert(db <= 0.15);
+        }
+    }
+    printf("[pass] test_auto_preamp_sample_rates\n");
+}
+
 int main(void) {
     test_flat_response();
     test_peaking_and_shelves();
     test_auto_preamp_prevents_clipping();
+    test_auto_preamp_sample_rates();
     test_json_roundtrip();
     printf("ALL EQ TESTS PASSED\n");
     return 0;

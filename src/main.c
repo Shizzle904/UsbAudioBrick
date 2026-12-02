@@ -16,13 +16,14 @@
 
 typedef enum {
     TAB_CTRL = 0,
+    TAB_DAC,
     TAB_EQ,
     TAB_PRESETS,
     TAB_COUNT
 } UiTab;
 
 static const char *TAB_NAMES[TAB_COUNT] = {
-    "状态控制", "多段 EQ", "预设与日志"
+    "状态控制", "DAC 详情", "多段 EQ", "预设与日志"
 };
 
 static const SDL_Color COL_BG       = { 14, 16, 24, 255 };
@@ -56,6 +57,8 @@ static void show_toast(const char *msg) {
 static UiTab         g_tab = TAB_CTRL;
 static int           g_want_quit = 0;
 static AudioSnapshot g_snap;
+static UsbDacDetail  g_dac_detail;
+static int           g_dac_scroll = 0;
 
 #define CTRL_ITEMS 7
 static int g_ctrl_sel = 0;
@@ -292,6 +295,10 @@ static void handle_dir(int bt) {
             g_ctrl_sel = (g_ctrl_sel + 1) % CTRL_ITEMS;
             ensure_ctrl_visible();
         }
+    } else if (g_tab == TAB_DAC) {
+        int max_sc = g_dac_detail.num_altsets > 4 ? g_dac_detail.num_altsets - 4 : 0;
+        if (bt == BT_UP && g_dac_scroll > 0) g_dac_scroll--;
+        else if (bt == BT_DOWN && g_dac_scroll < max_sc) g_dac_scroll++;
     } else if (g_tab == TAB_EQ) {
         if (bt == BT_LEFT) {
             g_eq_band = (g_eq_band + USBEQ_MAX_BANDS - 1) % USBEQ_MAX_BANDS;
@@ -400,6 +407,11 @@ static void handle_press(int bt) {
         int d = (bt == BT_R1) ? 1 : -1;
         g_tab = (UiTab)(((int)g_tab + d + TAB_COUNT) % TAB_COUNT);
         if (g_tab == TAB_PRESETS) refresh_logs(1);
+        else if (g_tab == TAB_DAC) {
+            audio_ctrl_poll(&g_snap);
+            audio_ctrl_get_dac_detail(&g_snap, &g_dac_detail);
+            g_dac_scroll = 0;
+        }
         return;
     }
 
@@ -414,6 +426,15 @@ static void handle_press(int bt) {
         else if (bt == BT_X) {
             audio_ctrl_poll(&g_snap);
             show_toast("已刷新设备状态");
+        }
+    } else if (g_tab == TAB_DAC) {
+        if (bt == BT_A || bt == BT_X) {
+            audio_ctrl_poll(&g_snap);
+            if (audio_ctrl_get_dac_detail(&g_snap, &g_dac_detail) == 0) {
+                show_toast("已刷新 USB DAC 硬件详情");
+            } else {
+                show_toast("当前未接入外部 USB DAC");
+            }
         }
     } else if (g_tab == TAB_EQ) {
         UsbAudioSettings *cfg = audio_ctrl_settings();
@@ -522,17 +543,166 @@ static void draw_header(const PlatformStatus *st) {
         int w = ui_text_width(F_S, TAB_NAMES[i]);
         ui_draw_text(F_S, TAB_NAMES[i], tx, 17, 160, ALIGN_LEFT, active ? COL_WHITE : COL_DIM);
         if (active) ui_fill_round(tx, 54, w, 4, 2, COL_ACCENT);
-        tx += w + 28;
+        tx += w + 24;
     }
 
     char right[160];
-    snprintf(right, sizeof(right), "%s  ·  EQ %s  ·  %d%%%s  %s",
-             g_snap.connected ? "Type-C 已接入" : "未接入耳机",
+    snprintf(right, sizeof(right), "EQ %s  ·  %d%%%s  %s",
              audio_ctrl_settings()->eq_enabled ? "开" : "关",
              st->bat_pct >= 0 ? st->bat_pct : 0,
              st->charging ? "+" : "",
              st->clock_str);
-    ui_draw_text(F_XS, right, WIN_W - 24, 18, 520, ALIGN_RIGHT, COL_GRAY);
+    int rw = ui_draw_text(F_XS, right, WIN_W - 24, 19, 360, ALIGN_RIGHT, COL_GRAY);
+    if (g_snap.connected) {
+        int dw = ui_text_width(F_XS, "DAC") + 16;
+        if (dw < 46) dw = 46;
+        int dx = WIN_W - 24 - rw - 14 - dw;
+        ui_fill_round(dx, 18, dw, 28, 6, COL_BADGE);
+        ui_rect_outline(dx, 18, dw, 28, 1, COL_ACCENT);
+        ui_draw_text(F_XS, "DAC", dx + dw / 2, 19, dw - 4, ALIGN_CENTER, COL_ACCENT);
+    }
+}
+
+static void draw_footer(const char *hint);
+
+static void fmt_rate_khz(int rate, char *buf, size_t sz) {
+    if (rate <= 0) snprintf(buf, sz, "--");
+    else if ((rate % 1000) == 0) snprintf(buf, sz, "%d kHz", rate / 1000);
+    else snprintf(buf, sz, "%.1f kHz", (double)rate / 1000.0);
+}
+
+static void draw_dac_tab(void) {
+    if (!g_snap.connected || !g_dac_detail.valid) {
+        ui_fill_round(24, 96, WIN_W - 48, 150, 14, COL_PANEL);
+        ui_rect_outline(24, 96, WIN_W - 48, 150, 1, (SDL_Color){ 48, 56, 76, 255 });
+        ui_draw_text(F_M, "未检测到外部 USB DAC 设备", WIN_W / 2, 138, WIN_W - 96, ALIGN_CENTER, COL_WHITE);
+        ui_draw_text(F_XS, "插入 Type-C 小尾巴或 USB 声卡后按 A 刷新查看全部格式、位深、采样率与比特率",
+                     WIN_W / 2, 186, WIN_W - 96, ALIGN_CENTER, COL_GRAY);
+        draw_footer("L1/R1 切换分页   A/X 刷新   B 退出 (保持后台运行)");
+        return;
+    }
+
+    /* Hardware summary card (y = 76..218) */
+    ui_fill_round(24, 76, WIN_W - 48, 142, 14, COL_PANEL);
+    ui_rect_outline(24, 76, WIN_W - 48, 142, 1, COL_ACCENT);
+
+    char h1[160], h1r[64], h2[180], h3[180];
+    snprintf(h1, sizeof(h1), "设备: %s", g_dac_detail.card_name[0] ? g_dac_detail.card_name : "USB Audio DAC");
+    if (g_dac_detail.usbid[0]) {
+        snprintf(h1r, sizeof(h1r), "card %d · USB %s", g_dac_detail.card_index, g_dac_detail.usbid);
+    } else {
+        snprintf(h1r, sizeof(h1r), "card %d", g_dac_detail.card_index);
+    }
+    if (g_dac_detail.sw_vol_fallback) {
+        snprintf(h2, sizeof(h2), "音量控制: 软件音量降级 (无硬件混音器) · 当前 %.1f dB", g_dac_detail.db_cur);
+    } else {
+        snprintf(h2, sizeof(h2), "硬件混音器: %s · 当前 %.1f dB (量程 %.1f ~ %.1f dB)",
+                 g_dac_detail.mixer_name[0] ? g_dac_detail.mixer_name : "PCM",
+                 g_dac_detail.db_cur, g_dac_detail.db_min, g_dac_detail.db_max);
+    }
+    if (g_dac_detail.hw_active) {
+        char hw_sr[24];
+        fmt_rate_khz(g_dac_detail.hw_rate, hw_sr, sizeof(hw_sr));
+        snprintf(h3, sizeof(h3), "当前实时硬件链路 (hw_params): %s · %s · %d 声道",
+                 g_dac_detail.hw_format[0] ? g_dac_detail.hw_format : "--",
+                 hw_sr, g_dac_detail.hw_channels);
+    } else {
+        snprintf(h3, sizeof(h3), "当前实时硬件链路 (hw_params): 空闲 (未在播放)");
+    }
+
+    ui_draw_text(F_S,  h1,  44, 88,  660, ALIGN_LEFT, COL_WHITE);
+    ui_draw_text(F_XS, h1r, WIN_W - 44, 92, 240, ALIGN_RIGHT, COL_ACCENT);
+    ui_draw_text(F_XS, h2,  44, 126, WIN_W - 88, ALIGN_LEFT, COL_GRAY);
+    ui_draw_text(F_XS, h3,  44, 156, WIN_W - 88, ALIGN_LEFT, g_dac_detail.hw_active ? COL_BLUE : COL_DIM);
+
+    char all_sr[220] = "支持采样率汇总: ";
+    if (g_snap.num_supported_rates > 0) {
+        for (int i = 0; i < g_snap.num_supported_rates; i++) {
+            char tk[24];
+            fmt_rate_khz(g_snap.supported_rates[i], tk, sizeof(tk));
+            if (i > 0) strncat(all_sr, " / ", sizeof(all_sr) - strlen(all_sr) - 1);
+            strncat(all_sr, tk, sizeof(all_sr) - strlen(all_sr) - 1);
+        }
+    } else {
+        strncat(all_sr, "未上报", sizeof(all_sr) - strlen(all_sr) - 1);
+    }
+    ui_draw_text(F_XS, all_sr, 44, 184, WIN_W - 88, ALIGN_LEFT, COL_ACCENT);
+
+    char sec[96];
+    snprintf(sec, sizeof(sec), "支持的全部播放格式、采样率与 PCM 比特率 (共 %d 组 Altset)", g_dac_detail.num_altsets);
+    ui_draw_text(F_XS, sec, 28, 228, WIN_W - 56, ALIGN_LEFT, COL_GRAY);
+
+    const int vis = 4;
+    if (g_dac_detail.num_altsets == 0) {
+        ui_fill_round(24, 260, WIN_W - 48, 80, 12, COL_CARD);
+        ui_draw_text(F_S, "未能从 /proc/asound/cardN/stream0 解析到 Altset 信息",
+                     WIN_W / 2, 286, WIN_W - 96, ALIGN_CENTER, COL_DIM);
+    } else {
+        for (int r = 0; r < vis; r++) {
+            int idx = g_dac_scroll + r;
+            if (idx >= g_dac_detail.num_altsets) break;
+            const UsbDacAltset *a = &g_dac_detail.altsets[idx];
+            int cy = 260 + r * 110;
+            ui_fill_round(24, cy, WIN_W - 64, 100, 12, COL_CARD);
+            ui_rect_outline(24, cy, WIN_W - 64, 100, 1, (SDL_Color){ 48, 58, 82, 255 });
+
+            char title[128], br_range[96] = "";
+            int ch = (a->channels > 0) ? a->channels : 2;
+            if (a->bit_depth > 0) {
+                snprintf(title, sizeof(title), "Altset #%d  ·  %s (%d-bit)  ·  %d 声道",
+                         a->altset_id, a->format[0] ? a->format : "PCM", a->bit_depth, ch);
+            } else {
+                snprintf(title, sizeof(title), "Altset #%d  ·  %s  ·  %d 声道",
+                         a->altset_id, a->format[0] ? a->format : "PCM", ch);
+            }
+            if (a->bit_depth > 0 && a->num_rates > 0) {
+                long lo_kbps = (long)a->rates[0] * a->bit_depth * ch / 1000;
+                long hi_kbps = (long)a->rates[a->num_rates - 1] * a->bit_depth * ch / 1000;
+                if (lo_kbps == hi_kbps) snprintf(br_range, sizeof(br_range), "PCM 比特率: %ld kbps", hi_kbps);
+                else snprintf(br_range, sizeof(br_range), "PCM 比特率: %ld ~ %ld kbps", lo_kbps, hi_kbps);
+            }
+
+            char rates_line[220] = "采样率: ";
+            if (a->continuous && a->rate_min > 0 && a->rate_max > 0) {
+                char rlo[24], rhi[24], rng[64];
+                fmt_rate_khz(a->rate_min, rlo, sizeof(rlo));
+                fmt_rate_khz(a->rate_max, rhi, sizeof(rhi));
+                snprintf(rng, sizeof(rng), "%s - %s (连续) · ", rlo, rhi);
+                strncat(rates_line, rng, sizeof(rates_line) - strlen(rates_line) - 1);
+            }
+            for (int i = 0; i < a->num_rates; i++) {
+                char tk[24];
+                fmt_rate_khz(a->rates[i], tk, sizeof(tk));
+                if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
+                strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+            }
+
+            char br_detail[220] = "各档比特率: ";
+            if (a->bit_depth > 0 && a->num_rates > 0) {
+                for (int i = 0; i < a->num_rates; i++) {
+                    long kbps = (long)a->rates[i] * a->bit_depth * ch / 1000;
+                    char tk[36];
+                    if ((a->rates[i] % 1000) == 0) snprintf(tk, sizeof(tk), "%dk=%ldk", a->rates[i] / 1000, kbps);
+                    else snprintf(tk, sizeof(tk), "%.1fk=%ldk", (double)a->rates[i] / 1000.0, kbps);
+                    if (i > 0) strncat(br_detail, " · ", sizeof(br_detail) - strlen(br_detail) - 1);
+                    strncat(br_detail, tk, sizeof(br_detail) - strlen(br_detail) - 1);
+                }
+                strncat(br_detail, " bps", sizeof(br_detail) - strlen(br_detail) - 1);
+            } else {
+                snprintf(br_detail, sizeof(br_detail), "各档比特率: 非标准线性 PCM 格式");
+            }
+
+            ui_draw_text(F_S,  title,      42, cy + 10, 560, ALIGN_LEFT, COL_WHITE);
+            ui_draw_text(F_XS, br_range,   WIN_W - 48, cy + 14, 340, ALIGN_RIGHT, COL_ACCENT);
+            ui_draw_text(F_XS, rates_line, 42, cy + 44, WIN_W - 100, ALIGN_LEFT, COL_BLUE);
+            ui_draw_text(F_XS, br_detail,  42, cy + 70, WIN_W - 100, ALIGN_LEFT, COL_GRAY);
+        }
+        if (g_dac_detail.num_altsets > vis) {
+            draw_scrollbar(WIN_W - 26, 260, 8, vis * 110 - 10,
+                           g_dac_scroll, vis, g_dac_detail.num_altsets, COL_ACCENT);
+        }
+    }
+    draw_footer("L1/R1 切换分页   上下 滚动   A/X 刷新硬件状态   B 退出 (保持后台运行)");
 }
 
 static void draw_footer(const char *hint) {
@@ -1043,6 +1213,9 @@ int main(int argc, char **argv) {
         if (now >= next_poll) {
             next_poll = now + 250;
             audio_ctrl_poll(&g_snap);
+            if (g_tab == TAB_DAC) {
+                audio_ctrl_get_dac_detail(&g_snap, &g_dac_detail);
+            }
         }
         if (g_tab == TAB_PRESETS && now >= next_log_poll) {
             next_log_poll = now + 1500;
@@ -1062,6 +1235,7 @@ int main(int argc, char **argv) {
 
         draw_header(&pst);
         if (g_tab == TAB_CTRL)         draw_ctrl_tab();
+        else if (g_tab == TAB_DAC)     draw_dac_tab();
         else if (g_tab == TAB_EQ)      draw_eq_tab();
         else                           draw_presets_tab();
 

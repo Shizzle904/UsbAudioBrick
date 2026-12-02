@@ -94,6 +94,7 @@ extern const float USBEQ_DEFAULT_FREQS[USBEQ_MAX_BANDS];
 
 void   eq_calc_biquad(const UsbEqBand *band, double sample_rate, BiquadCoeffs *out);
 double eq_eval_response_db(const UsbEqShm *p, double freq_hz, double sample_rate);
+float  eq_compute_effective_preamp_db_sr(const UsbEqShm *p, double sample_rate);
 float  eq_compute_effective_preamp_db(const UsbEqShm *p);
 
 void   eq_init_builtin_presets(EqPreset *presets, int *out_count);

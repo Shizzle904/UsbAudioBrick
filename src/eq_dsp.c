@@ -141,16 +141,18 @@ static double eval_bands_gain_db(const UsbEqShm *p, double freq_hz, double sr) {
     return 10.0 * log10(total_mag2);
 }
 
-float eq_compute_effective_preamp_db(const UsbEqShm *p) {
+float eq_compute_effective_preamp_db_sr(const UsbEqShm *p, double sample_rate) {
     if (!p) return 0.0f;
     if (!p->auto_preamp) {
         return clamp_f(p->preamp_db, -15.0f, 6.0f);
     }
     double max_db = 0.0;
-    const double sr = 48000.0;
+    double sr = (sample_rate > 8000.0) ? sample_rate : 48000.0;
+    double f_hi = 20000.0;
+    if (f_hi > 0.48 * sr) f_hi = 0.48 * sr;
     const int steps = 96;
     double log_min = log(20.0);
-    double log_max = log(20000.0);
+    double log_max = log(f_hi);
     for (int i = 0; i <= steps; i++) {
         double f = exp(log_min + (log_max - log_min) * ((double)i / (double)steps));
         double g = eval_bands_gain_db(p, f, sr);
@@ -162,9 +164,13 @@ float eq_compute_effective_preamp_db(const UsbEqShm *p) {
     return (float)preamp;
 }
 
+float eq_compute_effective_preamp_db(const UsbEqShm *p) {
+    return eq_compute_effective_preamp_db_sr(p, 48000.0);
+}
+
 double eq_eval_response_db(const UsbEqShm *p, double freq_hz, double sample_rate) {
     if (!p || !p->enabled) return 0.0;
-    return eval_bands_gain_db(p, freq_hz, sample_rate) + (double)eq_compute_effective_preamp_db(p);
+    return eval_bands_gain_db(p, freq_hz, sample_rate) + (double)eq_compute_effective_preamp_db_sr(p, sample_rate);
 }
 
 static void fill_preset_gains(EqPreset *p, const char *id, const char *name,
@@ -186,13 +192,14 @@ static void fill_preset_gains(EqPreset *p, const char *id, const char *name,
 }
 
 void eq_init_builtin_presets(EqPreset *presets, int *out_count) {
+    /*                        31     62    125    250    500     1k     2k     4k     8k    16k */
     static const float G_FLAT[10]   = {  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f,  0.0f };
-    static const float G_HARMAN[10] = {  2.5f,  3.5f,  1.5f, -0.5f,  0.0f,  0.0f,  1.5f,  2.0f,  0.0f,  1.5f };
-    static const float G_BASS[10]   = {  5.0f,  6.0f,  3.5f,  1.0f,  0.0f,  0.0f,  0.0f,  0.5f,  1.0f,  1.0f };
-    static const float G_VOCAL[10]  = { -1.5f, -1.0f,  0.0f,  1.0f,  1.5f,  2.5f,  3.0f,  1.5f, -1.5f,  0.5f };
-    static const float G_RETRO[10]  = {  1.5f,  2.5f,  2.0f,  1.0f,  0.5f,  0.0f, -1.0f, -2.5f, -3.0f, -2.0f };
-    static const float G_BRIGHT[10] = {  0.0f,  0.0f, -0.5f, -0.5f,  0.0f,  0.5f,  1.5f,  3.0f,  3.5f,  4.0f };
-    static const float G_NIGHT[10]  = {  3.0f,  3.5f,  1.5f,  0.0f, -0.5f,  0.0f,  0.5f,  1.5f,  2.0f,  2.0f };
+    static const float G_HARMAN[10] = {  4.5f,  5.5f,  2.5f, -2.0f, -0.5f,  0.5f,  3.0f,  4.0f,  1.0f,  2.5f };
+    static const float G_BASS[10]   = {  7.5f,  8.5f,  5.5f,  1.5f, -1.5f, -2.0f, -0.5f,  0.5f,  1.5f,  1.5f };
+    static const float G_VOCAL[10]  = { -4.5f, -4.0f, -2.5f,  0.0f,  2.0f,  4.5f,  5.5f,  3.0f, -3.5f,  2.0f };
+    static const float G_RETRO[10]  = {  3.5f,  5.0f,  4.5f,  3.0f,  1.5f,  0.0f, -2.5f, -5.0f, -6.5f, -7.0f };
+    static const float G_BRIGHT[10] = { -3.5f, -3.0f, -2.0f, -1.5f, -0.5f,  1.0f,  3.5f,  5.5f,  6.5f,  7.0f };
+    static const float G_NIGHT[10]  = {  5.5f,  6.0f,  3.0f,  1.0f, -0.5f, -1.0f, -2.5f, -3.5f, -1.5f, -2.5f };
 
     fill_preset_gains(&presets[0], "flat",   "平直原声 (Flat)",         0, G_FLAT);
     fill_preset_gains(&presets[1], "harman", "哈曼目标 (Harman IEM)",   0, G_HARMAN);

@@ -14,7 +14,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define USBEQ_MAX_CH 8
+#define USBEQ_MAX_CH    8
+#define USBEQ_CHUNK_FRM 256
 
 typedef struct {
     double z1[USBEQ_MAX_CH];
@@ -36,8 +37,17 @@ typedef struct {
     int               sw_vol_active;
     double            preamp_lin;
     double            sw_vol_lin;
+    double            cur_gain;
+    double            target_gain;
+    double            gain_step;
+    int               ramp_left;
+    int               gain_inited;
+    uint32_t          dither_rng;
+
     int               num_bands;
     BandState         bands[USBEQ_MAX_BANDS];
+    BandState        *active_bands[USBEQ_MAX_BANDS];
+    int               n_active;
 } UsbEqPriv;
 
 static void try_map_shm(UsbEqPriv *priv) {
@@ -60,6 +70,28 @@ static void try_map_shm(UsbEqPriv *priv) {
     }
 }
 
+static void set_target_gain(UsbEqPriv *priv, double new_target) {
+    priv->target_gain = new_target;
+    if (!priv->gain_inited) {
+        priv->cur_gain = new_target;
+        priv->gain_step = 0.0;
+        priv->ramp_left = 0;
+        priv->gain_inited = 1;
+        return;
+    }
+    double diff = new_target - priv->cur_gain;
+    if (fabs(diff) <= 1e-5) {
+        priv->cur_gain = new_target;
+        priv->gain_step = 0.0;
+        priv->ramp_left = 0;
+    } else {
+        int rframes = (int)((priv->rate > 0 ? (double)priv->rate : 48000.0) * 0.008);
+        if (rframes < 16) rframes = 16;
+        priv->ramp_left = rframes;
+        priv->gain_step = diff / (double)rframes;
+    }
+}
+
 static void update_params_if_needed(UsbEqPriv *priv, int force) {
     try_map_shm(priv);
     if (!priv->shm) {
@@ -67,6 +99,8 @@ static void update_params_if_needed(UsbEqPriv *priv, int force) {
         priv->sw_vol_active = 0;
         priv->preamp_lin = 1.0;
         priv->sw_vol_lin = 1.0;
+        priv->n_active = 0;
+        set_target_gain(priv, 1.0);
         return;
     }
     if (priv->shm->magic != USBEQ_MAGIC || priv->shm->abi_ver != USBEQ_ABI_VER) {
@@ -89,15 +123,20 @@ static void update_params_if_needed(UsbEqPriv *priv, int force) {
     if (priv->sw_vol_lin < 0.0) priv->sw_vol_lin = 0.0;
     if (priv->sw_vol_lin > 1.0) priv->sw_vol_lin = 1.0;
 
-    float preamp_db = eq_compute_effective_preamp_db(&snap);
+    double sr = (priv->rate > 0) ? (double)priv->rate : 48000.0;
+    float preamp_db = eq_compute_effective_preamp_db_sr(&snap, sr);
     priv->preamp_lin = priv->eq_enabled ? pow(10.0, (double)preamp_db / 20.0) : 1.0;
+
+    double tgt_gain = (priv->eq_enabled ? priv->preamp_lin : 1.0) *
+                      (priv->sw_vol_active ? priv->sw_vol_lin : 1.0);
+    set_target_gain(priv, tgt_gain);
 
     int nb = snap.num_bands;
     if (nb < 0) nb = 0;
     if (nb > USBEQ_MAX_BANDS) nb = USBEQ_MAX_BANDS;
     priv->num_bands = nb;
 
-    double sr = (priv->rate > 0) ? (double)priv->rate : 48000.0;
+    int na = 0;
     for (int b = 0; b < nb; b++) {
         if (priv->bands[b].last_type != snap.bands[b].type) {
             memset(priv->bands[b].z1, 0, sizeof(priv->bands[b].z1));
@@ -105,7 +144,16 @@ static void update_params_if_needed(UsbEqPriv *priv, int force) {
             priv->bands[b].last_type = snap.bands[b].type;
         }
         eq_calc_biquad(&snap.bands[b], sr, &priv->bands[b].c);
+        if (priv->eq_enabled && snap.bands[b].enabled &&
+            fabs((double)snap.bands[b].gain_db) >= 0.05) {
+            priv->active_bands[na++] = &priv->bands[b];
+        } else {
+            /* Keep bypassed band delay lines clean */
+            memset(priv->bands[b].z1, 0, sizeof(priv->bands[b].z1));
+            memset(priv->bands[b].z2, 0, sizeof(priv->bands[b].z2));
+        }
     }
+    priv->n_active = na;
 }
 
 static int usbeq_init(snd_pcm_extplug_t *ext) {
@@ -113,13 +161,48 @@ static int usbeq_init(snd_pcm_extplug_t *ext) {
     priv->rate = ext->rate;
     priv->channels = ext->channels;
     priv->format = ext->format;
+    priv->gain_inited = 0;
+    priv->ramp_left = 0;
+    priv->cur_gain = 1.0;
+    priv->target_gain = 1.0;
+    priv->gain_step = 0.0;
+    if (priv->dither_rng == 0) priv->dither_rng = 0x2468ACE1u;
     for (int b = 0; b < USBEQ_MAX_BANDS; b++) {
         memset(priv->bands[b].z1, 0, sizeof(priv->bands[b].z1));
         memset(priv->bands[b].z2, 0, sizeof(priv->bands[b].z2));
         priv->bands[b].last_type = -1;
     }
+    priv->n_active = 0;
     update_params_if_needed(priv, 1);
     return 0;
+}
+
+static inline uint32_t xorshift32(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+/* Triangular PDF dither in [-1.0, +1.0] LSB for S16_LE output */
+static inline double tpdf_lsb(uint32_t *rng) {
+    double r1 = (double)(xorshift32(rng) & 0xFFFFu) * (1.0 / 65536.0);
+    double r2 = (double)(xorshift32(rng) & 0xFFFFu) * (1.0 / 65536.0);
+    return r1 - r2;
+}
+
+/* Smooth soft-knee limiter above |x| = 0.96 to prevent harsh digital clipping */
+static inline double soft_limit(double x) {
+    if (x <= 0.96 && x >= -0.96) return x;
+    double ax = fabs(x);
+    double y = 0.96 + 0.04 * tanh((ax - 0.96) / 0.04);
+    return (x < 0.0) ? -y : y;
+}
+
+static inline double flush_denormal(double v) {
+    return (fabs(v) < 1e-18) ? 0.0 : v;
 }
 
 static inline double read_sample(snd_pcm_format_t fmt, const uint8_t *p) {
@@ -155,13 +238,12 @@ static inline double read_sample(snd_pcm_format_t fmt, const uint8_t *p) {
     }
 }
 
-static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x) {
-    if (x > 1.0) x = 1.0;
-    else if (x < -1.0) x = -1.0;
+static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x, uint32_t *rng) {
+    x = soft_limit(x);
 
     switch (fmt) {
     case SND_PCM_FORMAT_S16_LE: {
-        long v = lrint(x * 32767.0);
+        long v = lrint(x * 32767.0 + tpdf_lsb(rng));
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;
         int16_t s = (int16_t)v;
@@ -203,6 +285,173 @@ static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x) {
     }
 }
 
+static inline int is_interleaved_stereo(const snd_pcm_channel_area_t *areas, unsigned int sample_bits) {
+    return (areas[0].addr == areas[1].addr &&
+            areas[0].step == sample_bits * 2 &&
+            areas[1].step == sample_bits * 2 &&
+            areas[1].first == areas[0].first + sample_bits &&
+            (areas[0].first & 7u) == 0);
+}
+
+static void process_stereo_chunk_biquads(UsbEqPriv *priv, double *buf_l, double *buf_r, size_t n) {
+    const int na = priv->n_active;
+    for (int bi = 0; bi < na; bi++) {
+        BandState *bs = priv->active_bands[bi];
+        const double b0 = bs->c.b0;
+        const double b1 = bs->c.b1;
+        const double b2 = bs->c.b2;
+        const double a1 = bs->c.a1;
+        const double a2 = bs->c.a2;
+        double z1l = bs->z1[0], z2l = bs->z2[0];
+        double z1r = bs->z1[1], z2r = bs->z2[1];
+
+        for (size_t i = 0; i < n; i++) {
+            double xl = buf_l[i];
+            double yl = b0 * xl + z1l;
+            z1l = b1 * xl - a1 * yl + z2l;
+            z2l = b2 * xl - a2 * yl;
+            buf_l[i] = yl;
+
+            double xr = buf_r[i];
+            double yr = b0 * xr + z1r;
+            z1r = b1 * xr - a1 * yr + z2r;
+            z2r = b2 * xr - a2 * yr;
+            buf_r[i] = yr;
+        }
+        bs->z1[0] = flush_denormal(z1l);
+        bs->z2[0] = flush_denormal(z2l);
+        bs->z1[1] = flush_denormal(z1r);
+        bs->z2[1] = flush_denormal(z2r);
+    }
+}
+
+static void transfer_stereo_interleaved(UsbEqPriv *priv,
+                                        snd_pcm_format_t fmt,
+                                        uint8_t *dp,
+                                        const uint8_t *sp,
+                                        snd_pcm_uframes_t size) {
+    double buf_l[USBEQ_CHUNK_FRM];
+    double buf_r[USBEQ_CHUNK_FRM];
+    uint32_t rng = priv->dither_rng;
+    double g = priv->cur_gain;
+    const double tgt = priv->target_gain;
+    const double step = priv->gain_step;
+    int rleft = priv->ramp_left;
+
+    snd_pcm_uframes_t done = 0;
+    while (done < size) {
+        size_t chunk = (size - done > USBEQ_CHUNK_FRM) ? USBEQ_CHUNK_FRM : (size_t)(size - done);
+
+        /* 1. Read & apply gain (with anti-zipper ramp) */
+        if (fmt == SND_PCM_FORMAT_S16_LE) {
+            const int16_t *s16 = (const int16_t *)sp;
+            const double inv = 1.0 / 32768.0;
+            if (rleft == 0) {
+                const double scale = inv * g;
+                for (size_t i = 0; i < chunk; i++) {
+                    buf_l[i] = (double)s16[i * 2] * scale;
+                    buf_r[i] = (double)s16[i * 2 + 1] * scale;
+                }
+            } else {
+                for (size_t i = 0; i < chunk; i++) {
+                    if (rleft > 0) {
+                        g += step;
+                        if (--rleft == 0) g = tgt;
+                    }
+                    double scale = inv * g;
+                    buf_l[i] = (double)s16[i * 2] * scale;
+                    buf_r[i] = (double)s16[i * 2 + 1] * scale;
+                }
+            }
+            sp += chunk * 4;
+        } else if (fmt == SND_PCM_FORMAT_S32_LE) {
+            const int32_t *s32 = (const int32_t *)sp;
+            const double inv = 1.0 / 2147483648.0;
+            if (rleft == 0) {
+                const double scale = inv * g;
+                for (size_t i = 0; i < chunk; i++) {
+                    buf_l[i] = (double)s32[i * 2] * scale;
+                    buf_r[i] = (double)s32[i * 2 + 1] * scale;
+                }
+            } else {
+                for (size_t i = 0; i < chunk; i++) {
+                    if (rleft > 0) {
+                        g += step;
+                        if (--rleft == 0) g = tgt;
+                    }
+                    double scale = inv * g;
+                    buf_l[i] = (double)s32[i * 2] * scale;
+                    buf_r[i] = (double)s32[i * 2 + 1] * scale;
+                }
+            }
+            sp += chunk * 8;
+        } else { /* SND_PCM_FORMAT_FLOAT_LE */
+            const float *sf = (const float *)sp;
+            if (rleft == 0) {
+                for (size_t i = 0; i < chunk; i++) {
+                    buf_l[i] = (double)sf[i * 2] * g;
+                    buf_r[i] = (double)sf[i * 2 + 1] * g;
+                }
+            } else {
+                for (size_t i = 0; i < chunk; i++) {
+                    if (rleft > 0) {
+                        g += step;
+                        if (--rleft == 0) g = tgt;
+                    }
+                    buf_l[i] = (double)sf[i * 2] * g;
+                    buf_r[i] = (double)sf[i * 2 + 1] * g;
+                }
+            }
+            sp += chunk * 8;
+        }
+
+        /* 2. Active compacted biquad filter cascade */
+        if (priv->n_active > 0) {
+            process_stereo_chunk_biquads(priv, buf_l, buf_r, chunk);
+        }
+
+        /* 3. Soft limit + quantize + write */
+        if (fmt == SND_PCM_FORMAT_S16_LE) {
+            int16_t *d16 = (int16_t *)dp;
+            for (size_t i = 0; i < chunk; i++) {
+                double xl = soft_limit(buf_l[i]);
+                double xr = soft_limit(buf_r[i]);
+                long vl = lrint(xl * 32767.0 + tpdf_lsb(&rng));
+                long vr = lrint(xr * 32767.0 + tpdf_lsb(&rng));
+                if (vl > 32767) vl = 32767; else if (vl < -32768) vl = -32768;
+                if (vr > 32767) vr = 32767; else if (vr < -32768) vr = -32768;
+                d16[i * 2]     = (int16_t)vl;
+                d16[i * 2 + 1] = (int16_t)vr;
+            }
+            dp += chunk * 4;
+        } else if (fmt == SND_PCM_FORMAT_S32_LE) {
+            int32_t *d32 = (int32_t *)dp;
+            for (size_t i = 0; i < chunk; i++) {
+                double xl = soft_limit(buf_l[i]) * 2147483647.0;
+                double xr = soft_limit(buf_r[i]) * 2147483647.0;
+                if (xl > 2147483647.0) xl = 2147483647.0; else if (xl < -2147483648.0) xl = -2147483648.0;
+                if (xr > 2147483647.0) xr = 2147483647.0; else if (xr < -2147483648.0) xr = -2147483648.0;
+                d32[i * 2]     = (int32_t)llrint(xl);
+                d32[i * 2 + 1] = (int32_t)llrint(xr);
+            }
+            dp += chunk * 8;
+        } else { /* SND_PCM_FORMAT_FLOAT_LE */
+            float *df = (float *)dp;
+            for (size_t i = 0; i < chunk; i++) {
+                df[i * 2]     = (float)soft_limit(buf_l[i]);
+                df[i * 2 + 1] = (float)soft_limit(buf_r[i]);
+            }
+            dp += chunk * 8;
+        }
+
+        done += chunk;
+    }
+
+    priv->dither_rng = rng;
+    priv->cur_gain = g;
+    priv->ramp_left = rleft;
+}
+
 static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
                                         const snd_pcm_channel_area_t *dst_areas,
                                         snd_pcm_uframes_t dst_offset,
@@ -214,21 +463,43 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
 
     if (size == 0) return 0;
 
-    if (!priv->eq_enabled && !priv->sw_vol_active && ext->format == ext->slave_format) {
+    const snd_pcm_format_t sfmt = ext->format;
+    const snd_pcm_format_t dfmt = ext->slave_format;
+
+    /* Zero-cost bypass only when EQ off, no sw_vol, same format, and gain ramp settled at 1.0 */
+    if (!priv->eq_enabled && !priv->sw_vol_active && sfmt == dfmt &&
+        priv->ramp_left == 0 && fabs(priv->cur_gain - 1.0) <= 1e-5) {
         snd_pcm_areas_copy(dst_areas, dst_offset, src_areas, src_offset,
-                           ext->channels, size, ext->format);
+                           ext->channels, size, sfmt);
         return (snd_pcm_sframes_t)size;
+    }
+
+    /* Fast path: interleaved stereo with matching S16_LE / S32_LE / FLOAT_LE format */
+    if (ext->channels == 2 && sfmt == dfmt &&
+        (sfmt == SND_PCM_FORMAT_S16_LE || sfmt == SND_PCM_FORMAT_S32_LE ||
+         sfmt == SND_PCM_FORMAT_FLOAT_LE)) {
+        unsigned int sbits = (sfmt == SND_PCM_FORMAT_S16_LE) ? 16u : 32u;
+        if (is_interleaved_stereo(src_areas, sbits) &&
+            is_interleaved_stereo(dst_areas, sbits)) {
+            const uint8_t *sp = (const uint8_t *)src_areas[0].addr +
+                                (src_areas[0].first + src_offset * src_areas[0].step) / 8;
+            uint8_t *dp = (uint8_t *)dst_areas[0].addr +
+                          (dst_areas[0].first + dst_offset * dst_areas[0].step) / 8;
+            transfer_stereo_interleaved(priv, sfmt, dp, sp, size);
+            return (snd_pcm_sframes_t)size;
+        }
     }
 
     unsigned int nch = ext->channels;
     if (nch > USBEQ_MAX_CH) nch = USBEQ_MAX_CH;
 
-    const double gain_total = (priv->eq_enabled ? priv->preamp_lin : 1.0) *
-                              (priv->sw_vol_active ? priv->sw_vol_lin : 1.0);
-    const int do_eq = priv->eq_enabled;
-    const int nb = priv->num_bands;
-    const snd_pcm_format_t sfmt = ext->format;
-    const snd_pcm_format_t dfmt = ext->slave_format;
+    const int na = priv->n_active;
+    const double start_gain = priv->cur_gain;
+    const double tgt_gain = priv->target_gain;
+    const double gstep = priv->gain_step;
+    const int start_rleft = priv->ramp_left;
+    double end_gain = start_gain;
+    int end_rleft = start_rleft;
 
     for (unsigned int ch = 0; ch < nch; ch++) {
         const uint8_t *sp = (const uint8_t *)src_areas[ch].addr +
@@ -238,26 +509,41 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
         const size_t sstep = src_areas[ch].step / 8;
         const size_t dstep = dst_areas[ch].step / 8;
 
+        double g = start_gain;
+        int rleft = start_rleft;
+
         for (snd_pcm_uframes_t f = 0; f < size; f++) {
-            double x = read_sample(sfmt, sp) * gain_total;
-            if (do_eq) {
-                for (int b = 0; b < nb; b++) {
-                    const BiquadCoeffs *c = &priv->bands[b].c;
-                    if (c->b0 == 1.0 && c->b1 == 0.0 && c->b2 == 0.0 &&
-                        c->a1 == 0.0 && c->a2 == 0.0) {
-                        continue;
-                    }
-                    double y = c->b0 * x + priv->bands[b].z1[ch];
-                    priv->bands[b].z1[ch] = c->b1 * x - c->a1 * y + priv->bands[b].z2[ch];
-                    priv->bands[b].z2[ch] = c->b2 * x - c->a2 * y;
-                    x = y;
-                }
+            if (rleft > 0) {
+                g += gstep;
+                if (--rleft == 0) g = tgt_gain;
             }
-            write_sample(dfmt, dp, x);
+            double x = read_sample(sfmt, sp) * g;
+            for (int bi = 0; bi < na; bi++) {
+                BandState *bs = priv->active_bands[bi];
+                const BiquadCoeffs *c = &bs->c;
+                double y = c->b0 * x + bs->z1[ch];
+                bs->z1[ch] = c->b1 * x - c->a1 * y + bs->z2[ch];
+                bs->z2[ch] = c->b2 * x - c->a2 * y;
+                x = y;
+            }
+            write_sample(dfmt, dp, x, &priv->dither_rng);
             sp += sstep;
             dp += dstep;
         }
+
+        for (int bi = 0; bi < na; bi++) {
+            BandState *bs = priv->active_bands[bi];
+            bs->z1[ch] = flush_denormal(bs->z1[ch]);
+            bs->z2[ch] = flush_denormal(bs->z2[ch]);
+        }
+
+        if (ch == 0) {
+            end_gain = g;
+            end_rleft = rleft;
+        }
     }
+    priv->cur_gain = end_gain;
+    priv->ramp_left = end_rleft;
 
     if (ext->channels > USBEQ_MAX_CH) {
         if (sfmt == dfmt) {
@@ -273,7 +559,7 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
                 const size_t sstep = src_areas[ch].step / 8;
                 const size_t dstep = dst_areas[ch].step / 8;
                 for (snd_pcm_uframes_t f = 0; f < size; f++) {
-                    write_sample(dfmt, dp, read_sample(sfmt, sp));
+                    write_sample(dfmt, dp, read_sample(sfmt, sp), &priv->dither_rng);
                     sp += sstep;
                     dp += dstep;
                 }

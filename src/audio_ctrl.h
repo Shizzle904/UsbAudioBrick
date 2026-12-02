@@ -3,6 +3,9 @@
 
 #include "eq_common.h"
 
+#define USBAUDIO_MAX_RATES   16
+#define USBAUDIO_MAX_ALTSETS 8
+
 typedef struct {
     int    daemon_running;
     int    daemon_pid;
@@ -25,10 +28,43 @@ typedef struct {
     int    sw_vol_fallback;
     int    eq_plugin_installed;
     int    asound_hooked;
+    int    supported_rates[USBAUDIO_MAX_RATES];
+    int    num_supported_rates;
 } AudioSnapshot;
+
+typedef struct {
+    int  altset_id;
+    char format[32];
+    int  bit_depth;
+    int  channels;
+    int  rates[USBAUDIO_MAX_RATES];
+    int  num_rates;
+    int  continuous;
+    int  rate_min;
+    int  rate_max;
+} UsbDacAltset;
+
+typedef struct {
+    int          valid;
+    int          card_index;
+    char         card_name[128];
+    char         usbid[32];
+    char         mixer_name[64];
+    double       db_min;
+    double       db_max;
+    double       db_cur;
+    int          sw_vol_fallback;
+    int          hw_active;
+    char         hw_format[32];
+    int          hw_rate;
+    int          hw_channels;
+    UsbDacAltset altsets[USBAUDIO_MAX_ALTSETS];
+    int          num_altsets;
+} UsbDacDetail;
 
 void audio_ctrl_init(const char *appdir);
 void audio_ctrl_poll(AudioSnapshot *snap);
+int  audio_ctrl_get_dac_detail(const AudioSnapshot *snap, UsbDacDetail *out);
 
 int  audio_ctrl_daemon_start(void);
 int  audio_ctrl_daemon_stop(void);

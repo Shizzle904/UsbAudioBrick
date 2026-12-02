@@ -120,7 +120,164 @@ void audio_ctrl_poll(AudioSnapshot *snap) {
     if (cJSON_IsBool(v)) snap->sw_vol_fallback = cJSON_IsTrue(v) ? 1 : 0;
     else if (cJSON_IsNumber(v)) snap->sw_vol_fallback = v->valueint ? 1 : 0;
 
+    snap->num_supported_rates = 0;
+    cJSON *rarr = cJSON_GetObjectItemCaseSensitive(root, "supported_rates");
+    if (cJSON_IsArray(rarr)) {
+        int n = cJSON_GetArraySize(rarr);
+        for (int i = 0; i < n && snap->num_supported_rates < USBAUDIO_MAX_RATES; i++) {
+            cJSON *el = cJSON_GetArrayItem(rarr, i);
+            if (cJSON_IsNumber(el) && el->valueint >= 8000) {
+                snap->supported_rates[snap->num_supported_rates++] = el->valueint;
+            }
+        }
+    }
+
     cJSON_Delete(root);
+}
+
+static void add_unique_rate(int *rates, int *count, int max_rates, int r) {
+    if (r < 8000 || r > 384000) return;
+    for (int i = 0; i < *count; i++) {
+        if (rates[i] == r) return;
+    }
+    if (*count < max_rates) rates[(*count)++] = r;
+}
+
+static int infer_bit_depth_from_fmt(const char *fmt) {
+    if (!fmt) return 0;
+    if (strstr(fmt, "32") || strstr(fmt, "FLOAT")) return 32;
+    if (strstr(fmt, "24")) return 24;
+    if (strstr(fmt, "16")) return 16;
+    if (strstr(fmt, "8"))  return 8;
+    return 0;
+}
+
+static void trim_ws(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r' || s[l - 1] == ' ' || s[l - 1] == '\t')) {
+        s[--l] = '\0';
+    }
+}
+
+int audio_ctrl_get_dac_detail(const AudioSnapshot *snap, UsbDacDetail *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->card_index = -1;
+    if (!snap || !snap->connected || snap->card_index < 1) return -1;
+
+    int card = snap->card_index;
+    out->valid = 1;
+    out->card_index = card;
+    snprintf(out->card_name, sizeof(out->card_name), "%s", snap->card_name);
+    snprintf(out->mixer_name, sizeof(out->mixer_name), "%s", snap->mixer_name);
+    out->db_min = snap->db_min;
+    out->db_max = snap->db_max;
+    out->db_cur = snap->db_cur;
+    out->sw_vol_fallback = snap->sw_vol_fallback;
+
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/asound/card%d/usbid", card);
+    FILE *fp = fopen(path, "r");
+    if (fp) {
+        if (fgets(out->usbid, (int)sizeof(out->usbid), fp)) trim_ws(out->usbid);
+        fclose(fp);
+    }
+
+    snprintf(path, sizeof(path), "/proc/asound/card%d/stream0", card);
+    fp = fopen(path, "r");
+    if (fp) {
+        char line[256];
+        int in_playback = 0;
+        UsbDacAltset *cur = NULL;
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "Playback:", 9) == 0) { in_playback = 1; cur = NULL; continue; }
+            if (strncmp(line, "Capture:", 8) == 0)  { in_playback = 0; cur = NULL; continue; }
+            if (!in_playback) continue;
+
+            char *p;
+            if ((p = strstr(line, "Altset ")) != NULL) {
+                int aid = atoi(p + 7);
+                if (out->num_altsets < USBAUDIO_MAX_ALTSETS) {
+                    cur = &out->altsets[out->num_altsets++];
+                    memset(cur, 0, sizeof(*cur));
+                    cur->altset_id = aid;
+                } else {
+                    cur = NULL;
+                }
+                continue;
+            }
+            if (!cur) continue;
+
+            if ((p = strstr(line, "Format:")) != NULL) {
+                p += 7;
+                while (*p == ' ' || *p == '\t') p++;
+                snprintf(cur->format, sizeof(cur->format), "%s", p);
+                trim_ws(cur->format);
+                if (cur->bit_depth == 0) cur->bit_depth = infer_bit_depth_from_fmt(cur->format);
+            } else if ((p = strstr(line, "Channels:")) != NULL) {
+                cur->channels = atoi(p + 9);
+            } else if ((p = strstr(line, "Bits:")) != NULL) {
+                int b = atoi(p + 5);
+                if (b > 0) cur->bit_depth = b;
+            } else if ((p = strstr(line, "Rates:")) != NULL) {
+                p += 6;
+                if (strstr(p, "continuous")) {
+                    long lo = 0, hi = 0;
+                    if (sscanf(p, " %ld - %ld", &lo, &hi) == 2 && hi >= lo) {
+                        cur->continuous = 1;
+                        cur->rate_min = (int)lo;
+                        cur->rate_max = (int)hi;
+                        static const int std_rates[] = { 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000 };
+                        for (size_t i = 0; i < sizeof(std_rates) / sizeof(std_rates[0]); i++) {
+                            if (std_rates[i] >= lo && std_rates[i] <= hi) {
+                                add_unique_rate(cur->rates, &cur->num_rates, USBAUDIO_MAX_RATES, std_rates[i]);
+                            }
+                        }
+                    }
+                } else {
+                    while (*p) {
+                        while (*p && (*p < '0' || *p > '9')) p++;
+                        if (!*p) break;
+                        char *endp = NULL;
+                        long v = strtol(p, &endp, 10);
+                        if (endp == p) break;
+                        add_unique_rate(cur->rates, &cur->num_rates, USBAUDIO_MAX_RATES, (int)v);
+                        p = endp;
+                    }
+                }
+                for (int i = 0; i < cur->num_rates; i++) {
+                    for (int j = i + 1; j < cur->num_rates; j++) {
+                        if (cur->rates[j] < cur->rates[i]) {
+                            int t = cur->rates[i]; cur->rates[i] = cur->rates[j]; cur->rates[j] = t;
+                        }
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0p/sub0/hw_params", card);
+    fp = fopen(path, "r");
+    if (fp) {
+        char line[128];
+        while (fgets(line, sizeof(line), fp)) {
+            trim_ws(line);
+            if (strcmp(line, "closed") == 0) { out->hw_active = 0; break; }
+            if (strncmp(line, "format:", 7) == 0) {
+                const char *p = line + 7;
+                while (*p == ' ' || *p == '\t') p++;
+                snprintf(out->hw_format, sizeof(out->hw_format), "%s", p);
+                out->hw_active = 1;
+            } else if (strncmp(line, "channels:", 9) == 0) {
+                out->hw_channels = atoi(line + 9);
+            } else if (strncmp(line, "rate:", 5) == 0) {
+                out->hw_rate = atoi(line + 5);
+            }
+        }
+        fclose(fp);
+    }
+    return 0;
 }
 
 int audio_ctrl_daemon_start(void) {

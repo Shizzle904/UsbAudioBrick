@@ -2,7 +2,7 @@
 
 专为 **Trimui Brick 原厂系统（Stock OS）** 打造的轻量级 Type-C USB 音频增强工具，包含两部分：
 1. **事件驱动后台音量同步守护（`usbaudio_daemon`）**：插上任意 Type-C 耳机或小尾巴 DAC 即可自动识别，通过监听系统音量变化实时同步硬件音量（支持无硬件音量 DAC 的软件音量降级）。
-2. **系统级 10 段 ALSA EQ 插件（`libasound_module_pcm_usbeq.so`）与 SDL2 图形界面（`usbaudio_ui`）**：基于 ALSA `extplug` 在全局 `pcm.!hw` 挂载 10 段参量/图示均衡器，支持 GEQ/PEQ 双模式、实时频响曲线绘制、机内 48kHz 试听音源、预设管理与 `/etc/asound.conf` 无损备份还原。
+2. **系统级 10 段 ALSA EQ 插件（`libasound_module_pcm_usbeq.so`）与 SDL2 图形界面（`usbaudio_ui`）**：基于 ALSA `extplug` 在全局 `pcm.!hw` 与 `pcm.!plughw` 挂载 10 段参量/图示均衡器（64-bit double DSP + 8ms 增益斜坡 + 软限幅 + S16 TPDF 抖动），支持 GEQ/PEQ 双模式、USB DAC 硬件详情、实时频响曲线绘制、机内 48kHz 试听音源、预设管理与 `/etc/asound.conf` 无损备份还原，并深度联动 [KikoeruBrick](https://github.com/Shizzle904/KikoeruBrick)（`v1.4.0+`）。
 
 ---
 
@@ -26,14 +26,16 @@
 - **软件音量降级（Software Fallback）**：遇到不暴露硬件 Playback Volume 控件的 Type-C 耳机/转接线时，自动切换为软件音量模式，通过共享内存由 ALSA EQ 插件完成 `-45 dB ~ 0 dB` 增益衰减。
 
 ### 2. 系统级 10 段 ALSA EQ 插件与无损备份还原
-- **全局生效**：插件安装至 `/usr/lib/alsa-lib/libasound_module_pcm_usbeq.so`，并在 `/etc/asound.conf` 中挂载 `pcm.!hw`（`type usbeq`），对所有通过 ALSA `hw:1+` 播放的应用（如 MainUI、各类模拟器、Kikoeru、Vibe 等）均有效。
-- **共享内存热更新**：UI 与守护进程通过 `/tmp/usbeq_params.bin` 原子版本号同步参数，调节频段即时对音频流生效；如开启或关闭插件挂载，新开启的音频播放流立即应用新链路。
+- **全局生效（`pcm.!hw` + `pcm.!plughw`）**：插件安装至 `/usr/lib/alsa-lib/libasound_module_pcm_usbeq.so`，并在 `/etc/asound.conf` 中同时接管 `pcm.!hw` 与 `pcm.!plughw`（`type usbeq`），对所有通过 ALSA `hw:1+` 或 `plughw:1+` 播放的应用（如 MainUI、各类模拟器、[KikoeruBrick](https://github.com/Shizzle904/KikoeruBrick)、Vibe 等）均全局生效，内置声卡 `card 0` 直接透传零开销。
+- **高性能低功耗 DSP 与音质打磨**：支持活跃频段压缩（Active Band Compaction）、交错立体声分块寄存器快速路径（`S16_LE` / `S32_LE` / `FLOAT_LE`）、反非规格化数（Denormal）清零、8ms 增益平滑斜坡（消除切预设/调软件音量咔哒声）、0.96 软削波限幅、16-bit 输出 TPDF 三角抖动及按实际采样率对齐的自动 Preamp 防削波。
+- **共享内存热更新**：UI、守护进程与联动应用通过 `/tmp/usbeq_params.bin` 原子版本号同步参数，调节频段或切换预设零延迟生效；守护状态文件 `/tmp/usbaudio_state.json` 同步暴露 `appdir` 与 DAC 支持采样率列表 `supported_rates`。
 - **安全备份与卸载**：首次安装时自动将原 `/etc/asound.conf` 备份至 `/etc/asound.conf.orig`（避免重复覆盖）。随时可在 UI 内或通过 `./scripts/daemon.sh uninstall_eq` 一键还原原始 `/etc/asound.conf` 并移除插件文件，只保留纯音量同步或完全恢复出厂状态。
 
-### 3. 三标签页 SDL2 界面与内置 48kHz 试听音源
-- **状态控制（Tab 1）**：实时显示 Type-C 设备连接状态、声卡索引与名称、系统 `0/20` 与硬件数值/dB 映射、守护进程 PID 与 RSS 内存；支持启停守护、切换开机自启（`/mnt/SDCARD/System/starts/usbaudio_boot.sh`）、开关全局 EQ、切换音量曲线、安装/卸载 ALSA EQ 插件及切换试听音源。
-- **多段 EQ（Tab 2）**：实时绘制 `20 Hz ~ 20 kHz` 对数频响曲线与 10 段竖向滑块（默认频点 `31 / 62 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k Hz`），支持 **GEQ 图示模式** 与 **PEQ 参数模式**（增益 `-12.0 ~ +12.0 dB`、频率 `20 ~ 20000 Hz`、Q 值 `0.3 ~ 10.0`、滤波器类型 `PK` 峰值 / `LS` 低架 / `HS` 高架、Preamp `-15.0 ~ +6.0 dB` 或自动防削波）。
-- **预设与日志（Tab 3）**：提供 **7 套内置预设**（平直原声 Flat、哈曼目标 Harman IEM、低频增强 Bass Boost、人声清晰 Vocal / ASMR、复古暖声 Retro Warm、通透解析 Bright Detail、深夜轻听 Late Night）与 **4 个自定义槽位**（`自定义 1 ~ 4`），底部实时滚动查看 `/tmp/usbaudio_daemon.log` 守护运行日志。
+### 3. 四标签页 SDL2 界面与内置 48kHz 试听音源
+- **状态控制（Tab 1）**：实时显示 Type-C 设备连接状态、声卡索引与名称、系统 `0/20` 与硬件数值/dB 映射、守护进程 PID 与 RSS 内存；支持启停守护、切换开机自启（`/mnt/SDCARD/System/starts/usbaudio_boot.sh`）、开关全局 EQ、切换音量曲线、安装/卸载 ALSA EQ 插件及切换试听音源；顶栏接入外部 DAC 时高亮显示 `DAC` 徽章。
+- **DAC 详情（Tab 2）**：实时解析 `/proc/asound/card<N>/` 展示设备型号、USB VID:PID、硬件混音器 dB 量程、实时 `hw_params` 工作链路、支持采样率汇总，以及按 `Playback Altset` 逐组列出的全部格式/位深、声道数、采样率与无损 PCM 比特率（kbps）。
+- **多段 EQ（Tab 3）**：实时绘制 `20 Hz ~ 20 kHz` 对数频响曲线与 10 段竖向滑块（默认频点 `31 / 62 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k Hz`），支持 **GEQ 图示模式** 与 **PEQ 参数模式**（增益 `-12.0 ~ +12.0 dB`、频率 `20 ~ 20000 Hz`、Q 值 `0.3 ~ 10.0`、滤波器类型 `PK` 峰值 / `LS` 低架 / `HS` 高架、Preamp `-15.0 ~ +6.0 dB` 或自动防削波）。
+- **预设与日志（Tab 4）**：提供 **7 套深度调优内置预设**（平直原声 Flat、哈曼目标 Harman IEM、低频增强 Bass Boost、人声清晰 Vocal / ASMR、复古暖声 Retro Warm、通透解析 Bright Detail、深夜轻听 Late Night）与 **4 个自定义槽位**（`自定义 1 ~ 4`），底部实时滚动查看 `/tmp/usbaudio_daemon.log` 守护运行日志。
 - **内置 48kHz 实时试听音源**：支持在「关闭 / 谐波和弦 / 粉红噪声」间切换（48kHz S16 立体声），无需退出应用即可直接听出音量曲线与 EQ 调整效果。
 
 ---
@@ -43,7 +45,7 @@
 ### 全局按键
 | 按键 | 功能 |
 | :--- | :--- |
-| `L1` / `R1` | 切换顶部标签页（状态控制 / 多段 EQ / 预设与日志） |
+| `L1` / `R1` | 切换顶部标签页（状态控制 / DAC 详情 / 多段 EQ / 预设与日志） |
 | `Select` | 熄屏 / 唤醒屏幕 |
 | `Menu` | 打开 / 关闭功能菜单（刷新状态、返回桌面保持后台同步、停止后台并退出、关闭菜单） |
 | `B` | 返回桌面（退出 UI，后台守护与全局 EQ 持续生效）；在弹窗中为取消/关闭 |
@@ -81,7 +83,7 @@
 ## Trimui Brick Stock OS 安装与字体说明
 
 ### 安装步骤
-1. 从 Release 下载 `UsbAudioBrick_v1.0.0.zip` 并解压。
+1. 从 Release 下载 `UsbAudioBrick_v1.1.0.zip` 并解压。
 2. 将解压得到的 `UsbAudio` 目录完整复制到 TF 卡的 `/mnt/SDCARD/Apps/UsbAudio/`（确保其中包含 `usbaudio_ui`、`bin/usbaudio_daemon`、`lib/libasound_module_pcm_usbeq.so`、`launch.sh`、`config.json`、`buttons.ini`、`icon.png`、`scripts/daemon.sh`）。
 3. 在 Trimui Brick 原厂系统的「应用」列表中找到并打开 **Type-C 音频与EQ (USB Audio EQ)**：
    - 首次启动会自动挂载 ALSA EQ 插件并拉起 `usbaudio_daemon` 后台守护。
