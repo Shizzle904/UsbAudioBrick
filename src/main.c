@@ -148,6 +148,80 @@ static void open_confirm(ConfirmKind kind, const char *title, const char *sub) {
     snprintf(g_confirm_sub, sizeof(g_confirm_sub), "%s", sub ? sub : "");
 }
 
+static int altset_is_dsd(const UsbDacAltset *a, int *out_bpw) {
+    if (!a) return 0;
+    int is_dsd = (strstr(a->format, "DSD") != NULL || a->bit_depth == 1);
+    if (!is_dsd) return 0;
+    int bpw = 32;
+    if (strstr(a->format, "16")) bpw = 16;
+    else if (strstr(a->format, "U8")) bpw = 8;
+    if (out_bpw) *out_bpw = bpw;
+    return 1;
+}
+
+static int collect_altset_dsd_osrs(const UsbDacAltset *a, int *osrs, int max_n) {
+    int bpw = 32;
+    if (!altset_is_dsd(a, &bpw) || max_n <= 0) return 0;
+    static const int std_osrs[] = { 64, 128, 256, 512, 1024 };
+    int cnt = 0;
+    for (size_t s = 0; s < sizeof(std_osrs) / sizeof(std_osrs[0]) && cnt < max_n; s++) {
+        int need_rate = (44100 * std_osrs[s]) / bpw;
+        int matched = 0;
+        if (a->continuous && a->rate_min > 0 && a->rate_max > 0) {
+            if (need_rate >= a->rate_min && need_rate <= a->rate_max) matched = 1;
+        }
+        for (int i = 0; i < a->num_rates && !matched; i++) {
+            if (a->rates[i] == need_rate) matched = 1;
+        }
+        if (matched) osrs[cnt++] = std_osrs[s];
+    }
+    return cnt;
+}
+
+static void fmt_dac_dsd_summary(const UsbDacDetail *d, char *out, size_t n) {
+    int nat_osrs[8];
+    int nat_n = 0;
+    int dop_max = 0;
+    for (int i = 0; i < d->num_altsets; i++) {
+        const UsbDacAltset *a = &d->altsets[i];
+        int bpw = 0;
+        if (altset_is_dsd(a, &bpw)) {
+            int tmp[8];
+            int tn = collect_altset_dsd_osrs(a, tmp, 8);
+            for (int k = 0; k < tn; k++) {
+                int dup = 0;
+                for (int j = 0; j < nat_n; j++) if (nat_osrs[j] == tmp[k]) dup = 1;
+                if (!dup && nat_n < 8) nat_osrs[nat_n++] = tmp[k];
+            }
+        } else if (a->bit_depth >= 24) {
+            for (int r = 0; r < a->num_rates; r++) {
+                if (a->rates[r] >= 705600 && dop_max < 256) dop_max = 256;
+                else if (a->rates[r] >= 352800 && dop_max < 128) dop_max = 128;
+                else if (a->rates[r] >= 176400 && dop_max < 64) dop_max = 64;
+            }
+        }
+    }
+    for (int i = 0; i < nat_n; i++) {
+        for (int j = i + 1; j < nat_n; j++) {
+            if (nat_osrs[j] < nat_osrs[i]) { int t = nat_osrs[i]; nat_osrs[i] = nat_osrs[j]; nat_osrs[j] = t; }
+        }
+    }
+    if (nat_n > 0) {
+        char nbuf[96] = "";
+        for (int i = 0; i < nat_n; i++) {
+            char tk[16];
+            snprintf(tk, sizeof(tk), "%sDSD%d", i > 0 ? "/" : "", nat_osrs[i]);
+            strncat(nbuf, tk, sizeof(nbuf) - strlen(nbuf) - 1);
+        }
+        if (dop_max >= 64) snprintf(out, n, "原生 %s · DoP 最高 DSD%d", nbuf, dop_max);
+        else snprintf(out, n, "原生 %s", nbuf);
+    } else if (dop_max >= 64) {
+        snprintf(out, n, "DoP 最高 DSD%d (无原生 DSD Altset)", dop_max);
+    } else {
+        snprintf(out, n, "不支持 DSD");
+    }
+}
+
 static void fmt_freq_short(float hz, char *buf, size_t sz) {
     if (hz >= 1000.0f) {
         float khz = hz / 1000.0f;
@@ -615,16 +689,16 @@ static void draw_dac_tab(void) {
     ui_draw_text(F_XS, h2,  44, 126, WIN_W - 88, ALIGN_LEFT, COL_GRAY);
     ui_draw_text(F_XS, h3,  44, 156, WIN_W - 88, ALIGN_LEFT, g_dac_detail.hw_active ? COL_BLUE : COL_DIM);
 
-    char all_sr[220] = "支持采样率汇总: ";
+    char all_sr[280], dsd_sum[96];
+    fmt_dac_dsd_summary(&g_dac_detail, dsd_sum, sizeof(dsd_sum));
     if (g_snap.num_supported_rates > 0) {
-        for (int i = 0; i < g_snap.num_supported_rates; i++) {
-            char tk[24];
-            fmt_rate_khz(g_snap.supported_rates[i], tk, sizeof(tk));
-            if (i > 0) strncat(all_sr, " / ", sizeof(all_sr) - strlen(all_sr) - 1);
-            strncat(all_sr, tk, sizeof(all_sr) - strlen(all_sr) - 1);
-        }
+        char rlo[24], rhi[24];
+        fmt_rate_khz(g_snap.supported_rates[0], rlo, sizeof(rlo));
+        fmt_rate_khz(g_snap.supported_rates[g_snap.num_supported_rates - 1], rhi, sizeof(rhi));
+        snprintf(all_sr, sizeof(all_sr), "PCM: %s ~ %s (%d档)  ·  DSD: %s",
+                 rlo, rhi, g_snap.num_supported_rates, dsd_sum);
     } else {
-        strncat(all_sr, "未上报", sizeof(all_sr) - strlen(all_sr) - 1);
+        snprintf(all_sr, sizeof(all_sr), "DSD: %s", dsd_sum);
     }
     ui_draw_text(F_XS, all_sr, 44, 184, WIN_W - 88, ALIGN_LEFT, COL_ACCENT);
 
@@ -664,53 +738,97 @@ static void draw_dac_tab(void) {
             ui_fill_round(24, cy, WIN_W - 64, 98, 12, COL_CARD);
             ui_rect_outline(24, cy, WIN_W - 64, 98, 1, (SDL_Color){ 48, 58, 82, 255 });
 
-            char title[128], br_range[96] = "";
+            char title[160], br_range[96] = "", rates_line[256], br_detail[256];
             int ch = (a->channels > 0) ? a->channels : 2;
-            if (a->bit_depth > 0) {
-                snprintf(title, sizeof(title), "Altset #%d  ·  %s (%d-bit)  ·  %d 声道",
-                         a->altset_id, a->format[0] ? a->format : "PCM", a->bit_depth, ch);
-            } else {
-                snprintf(title, sizeof(title), "Altset #%d  ·  %s  ·  %d 声道",
-                         a->altset_id, a->format[0] ? a->format : "PCM", ch);
-            }
-            if (a->bit_depth > 0 && a->num_rates > 0) {
-                long lo_kbps = (long)a->rates[0] * a->bit_depth * ch / 1000;
-                long hi_kbps = (long)a->rates[a->num_rates - 1] * a->bit_depth * ch / 1000;
-                if (lo_kbps == hi_kbps) snprintf(br_range, sizeof(br_range), "PCM 比特率: %ld kbps", hi_kbps);
-                else snprintf(br_range, sizeof(br_range), "PCM 比特率: %ld ~ %ld kbps", lo_kbps, hi_kbps);
-            }
-
-            char rates_line[220] = "采样率: ";
-            if (a->continuous && a->rate_min > 0 && a->rate_max > 0) {
-                char rlo[24], rhi[24], rng[64];
-                fmt_rate_khz(a->rate_min, rlo, sizeof(rlo));
-                fmt_rate_khz(a->rate_max, rhi, sizeof(rhi));
-                snprintf(rng, sizeof(rng), "%s - %s (连续) · ", rlo, rhi);
-                strncat(rates_line, rng, sizeof(rates_line) - strlen(rates_line) - 1);
-            }
-            for (int i = 0; i < a->num_rates; i++) {
-                char tk[24];
-                fmt_rate_khz(a->rates[i], tk, sizeof(tk));
-                if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
-                strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
-            }
-
-            char br_detail[220] = "各档比特率: ";
-            if (a->bit_depth > 0 && a->num_rates > 0) {
-                for (int i = 0; i < a->num_rates; i++) {
-                    long kbps = (long)a->rates[i] * a->bit_depth * ch / 1000;
-                    char tk[36];
-                    if ((a->rates[i] % 1000) == 0) snprintf(tk, sizeof(tk), "%dk=%ldk", a->rates[i] / 1000, kbps);
-                    else snprintf(tk, sizeof(tk), "%.1fk=%ldk", (double)a->rates[i] / 1000.0, kbps);
-                    if (i > 0) strncat(br_detail, " · ", sizeof(br_detail) - strlen(br_detail) - 1);
-                    strncat(br_detail, tk, sizeof(br_detail) - strlen(br_detail) - 1);
+            int dsd_bpw = 0;
+            if (altset_is_dsd(a, &dsd_bpw)) {
+                int osrs[8];
+                int nosr = collect_altset_dsd_osrs(a, osrs, 8);
+                if (nosr > 0) {
+                    int lo_osr = osrs[0], hi_osr = osrs[nosr - 1];
+                    double hi_mhz = (44.1 * (double)hi_osr) / 1000.0;
+                    if (lo_osr == hi_osr) {
+                        snprintf(title, sizeof(title), "Altset #%d  ·  Native DSD%d · %s",
+                                 a->altset_id, hi_osr, a->format);
+                    } else {
+                        snprintf(title, sizeof(title), "Altset #%d  ·  Native DSD%d~%d · %s",
+                                 a->altset_id, lo_osr, hi_osr, a->format);
+                    }
+                    snprintf(br_range, sizeof(br_range), "1-bit · 最高 DSD%d (%.2f MHz)", hi_osr, hi_mhz);
+                    snprintf(rates_line, sizeof(rates_line), "精准匹配 DSD: ");
+                    snprintf(br_detail, sizeof(br_detail), "立体声码率: ");
+                    for (int k = 0; k < nosr; k++) {
+                        double mhz = (44.1 * (double)osrs[k]) / 1000.0;
+                        double mbps = mhz * (double)ch;
+                        char tk[36], bk[40];
+                        snprintf(tk, sizeof(tk), "%sDSD%d (%.2fM)", k > 0 ? " / " : "", osrs[k], mhz);
+                        snprintf(bk, sizeof(bk), "%sDSD%d=%.1fMbps", k > 0 ? " · " : "", osrs[k], mbps);
+                        strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+                        strncat(br_detail, bk, sizeof(br_detail) - strlen(br_detail) - 1);
+                    }
+                    char tail[32];
+                    snprintf(tail, sizeof(tail), " (%d-bit 容器)", dsd_bpw);
+                    strncat(br_detail, tail, sizeof(br_detail) - strlen(br_detail) - 1);
+                } else {
+                    snprintf(title, sizeof(title), "Altset #%d  ·  %s (1-bit DSD)  ·  %d 声道",
+                             a->altset_id, a->format, ch);
+                    snprintf(br_range, sizeof(br_range), "1-bit DSD (%d-bit 容器)", dsd_bpw);
+                    snprintf(rates_line, sizeof(rates_line), "容器时钟: ");
+                    for (int i = 0; i < a->num_rates; i++) {
+                        char tk[24];
+                        fmt_rate_khz(a->rates[i], tk, sizeof(tk));
+                        if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
+                        strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+                    }
+                    snprintf(br_detail, sizeof(br_detail), "各档比特率: 原生 1-bit DSD 封装格式");
                 }
-                strncat(br_detail, " bps", sizeof(br_detail) - strlen(br_detail) - 1);
             } else {
-                snprintf(br_detail, sizeof(br_detail), "各档比特率: 非标准线性 PCM 格式");
+                if (a->bit_depth > 0) {
+                    snprintf(title, sizeof(title), "Altset #%d  ·  %s (%d-bit)  ·  %d 声道",
+                             a->altset_id, a->format[0] ? a->format : "PCM", a->bit_depth, ch);
+                } else {
+                    snprintf(title, sizeof(title), "Altset #%d  ·  %s  ·  %d 声道",
+                             a->altset_id, a->format[0] ? a->format : "PCM", ch);
+                }
+                if (a->bit_depth > 0 && a->num_rates > 0) {
+                    long lo_kbps = (long)a->rates[0] * a->bit_depth * ch / 1000;
+                    long hi_kbps = (long)a->rates[a->num_rates - 1] * a->bit_depth * ch / 1000;
+                    if (lo_kbps == hi_kbps) snprintf(br_range, sizeof(br_range), "PCM 比特率: %ld kbps", hi_kbps);
+                    else snprintf(br_range, sizeof(br_range), "PCM 比特率: %ld ~ %ld kbps", lo_kbps, hi_kbps);
+                }
+
+                snprintf(rates_line, sizeof(rates_line), "采样率: ");
+                if (a->continuous && a->rate_min > 0 && a->rate_max > 0) {
+                    char rlo[24], rhi[24], rng[64];
+                    fmt_rate_khz(a->rate_min, rlo, sizeof(rlo));
+                    fmt_rate_khz(a->rate_max, rhi, sizeof(rhi));
+                    snprintf(rng, sizeof(rng), "%s - %s (连续) · ", rlo, rhi);
+                    strncat(rates_line, rng, sizeof(rates_line) - strlen(rates_line) - 1);
+                }
+                for (int i = 0; i < a->num_rates; i++) {
+                    char tk[24];
+                    fmt_rate_khz(a->rates[i], tk, sizeof(tk));
+                    if (i > 0) strncat(rates_line, ", ", sizeof(rates_line) - strlen(rates_line) - 1);
+                    strncat(rates_line, tk, sizeof(rates_line) - strlen(rates_line) - 1);
+                }
+
+                snprintf(br_detail, sizeof(br_detail), "各档比特率: ");
+                if (a->bit_depth > 0 && a->num_rates > 0) {
+                    for (int i = 0; i < a->num_rates; i++) {
+                        long kbps = (long)a->rates[i] * a->bit_depth * ch / 1000;
+                        char tk[36];
+                        if ((a->rates[i] % 1000) == 0) snprintf(tk, sizeof(tk), "%dk=%ldk", a->rates[i] / 1000, kbps);
+                        else snprintf(tk, sizeof(tk), "%.1fk=%ldk", (double)a->rates[i] / 1000.0, kbps);
+                        if (i > 0) strncat(br_detail, " · ", sizeof(br_detail) - strlen(br_detail) - 1);
+                        strncat(br_detail, tk, sizeof(br_detail) - strlen(br_detail) - 1);
+                    }
+                    strncat(br_detail, " bps", sizeof(br_detail) - strlen(br_detail) - 1);
+                } else {
+                    snprintf(br_detail, sizeof(br_detail), "各档比特率: 非标准线性 PCM 格式");
+                }
             }
 
-            ui_draw_text(F_S,  title,      42, cy + 10, 560, ALIGN_LEFT, COL_WHITE);
+            ui_draw_text(F_S,  title,      42, cy + 10, 600, ALIGN_LEFT, COL_WHITE);
             ui_draw_text(F_XS, br_range,   WIN_W - 48, cy + 14, 340, ALIGN_RIGHT, COL_ACCENT);
             ui_draw_text(F_XS, rates_line, 42, cy + 44, WIN_W - 100, ALIGN_LEFT, COL_BLUE);
             ui_draw_text(F_XS, br_detail,  42, cy + 70, WIN_W - 100, ALIGN_LEFT, COL_GRAY);

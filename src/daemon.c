@@ -6,6 +6,7 @@
 #include <alloca.h>
 #include <alsa/asoundlib.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -100,9 +101,24 @@ static int map_card0_raw_to_vol(long raw) {
     return best_vol;
 }
 
+static int is_usb_audio_card(int idx) {
+    if (idx < 0) return 0;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/asound/card%d/usbid", idx);
+    if (access(p, F_OK) == 0) return 1;
+    snprintf(p, sizeof(p), "/proc/asound/card%d/stream0", idx);
+    return (access(p, F_OK) == 0) ? 1 : 0;
+}
+
 static int open_card0_ctl(snd_ctl_t **out_ctl, unsigned int *out_numid) {
     snd_ctl_t *ctl = NULL;
-    if (snd_ctl_open(&ctl, "hw:0", SND_CTL_NONBLOCK) < 0) return -1;
+    /* Open built-in Allwinner audiocodec by ALSA card ID so it works even when
+     * a USB DAC plugged in at boot enumerates as card 0 and audiocodec shifts to card 1. */
+    if (snd_ctl_open(&ctl, "hw:audiocodec", SND_CTL_NONBLOCK) < 0) {
+        if (is_usb_audio_card(0) || snd_ctl_open(&ctl, "hw:0", SND_CTL_NONBLOCK) < 0) {
+            return -1;
+        }
+    }
     snd_ctl_subscribe_events(ctl, 1);
 
     snd_ctl_elem_list_t *list;
@@ -161,9 +177,79 @@ static int write_card0_sys_vol(snd_ctl_t *ctl, unsigned int numid, int vol) {
     return (snd_ctl_elem_write(ctl, val) < 0) ? -1 : 0;
 }
 
+/* TrimUI libshmvar.so runtime loader (zero extra NEEDED dep).
+ * keymon updates shmvar key 0 ("vol", 0..20) on every Brick hardware VOL+/VOL-
+ * press, even when a USB DAC booted as card 0 and keymon's hardcoded hw:0 mixer
+ * call fails. Monitoring shmvar keeps Brick volume keys working in ALL card orders. */
+typedef struct {
+    int   id;
+    void *addr;
+    char  pad[48];
+} TrimuiKeyShmInfo;
+
+typedef int (*fn_init_key_shm)(TrimuiKeyShmInfo *);
+typedef int (*fn_get_key_shm)(TrimuiKeyShmInfo *, int);
+typedef int (*fn_set_key_shm)(TrimuiKeyShmInfo *, int, int);
+typedef int (*fn_uninit_key_shm)(TrimuiKeyShmInfo *);
+
+static void             *g_shmvar_dl = NULL;
+static TrimuiKeyShmInfo  g_keyshm;
+static int               g_keyshm_ok = 0;
+static fn_init_key_shm   g_fn_init_shm = NULL;
+static fn_get_key_shm    g_fn_get_shm = NULL;
+static fn_set_key_shm    g_fn_set_shm = NULL;
+static fn_uninit_key_shm g_fn_uninit_shm = NULL;
+
+static void shmvar_init(void) {
+    memset(&g_keyshm, 0, sizeof(g_keyshm));
+    g_keyshm.id = -1;
+    g_keyshm.addr = (void *)-1;
+    void *dl = dlopen("/usr/trimui/lib/libshmvar.so", RTLD_LAZY);
+    if (!dl) dl = dlopen("libshmvar.so", RTLD_LAZY);
+    if (!dl) return;
+    g_fn_init_shm   = (fn_init_key_shm)dlsym(dl, "InitKeyShm");
+    g_fn_get_shm    = (fn_get_key_shm)dlsym(dl, "GetKeyShm");
+    g_fn_set_shm    = (fn_set_key_shm)dlsym(dl, "SetKeyShm");
+    g_fn_uninit_shm = (fn_uninit_key_shm)dlsym(dl, "UninitKeyShm");
+    if (!g_fn_init_shm || !g_fn_get_shm || !g_fn_set_shm) {
+        dlclose(dl);
+        return;
+    }
+    if (g_fn_init_shm(&g_keyshm) == 0 && g_keyshm.addr && g_keyshm.addr != (void *)-1) {
+        g_shmvar_dl = dl;
+        g_keyshm_ok = 1;
+        log_msg("Attached TrimUI libshmvar.so (vol=%d)", g_fn_get_shm(&g_keyshm, 0));
+    } else {
+        dlclose(dl);
+    }
+}
+
+static void shmvar_close(void) {
+    if (g_keyshm_ok && g_fn_uninit_shm) {
+        g_fn_uninit_shm(&g_keyshm);
+    }
+    g_keyshm_ok = 0;
+    if (g_shmvar_dl) {
+        dlclose(g_shmvar_dl);
+        g_shmvar_dl = NULL;
+    }
+}
+
+static int shmvar_read_vol(int *out_vol) {
+    if (!g_keyshm_ok || !g_fn_get_shm) return -1;
+    int v = g_fn_get_shm(&g_keyshm, 0);
+    if (v < 0 || v > 20) return -1;
+    *out_vol = v;
+    return 0;
+}
+
 static void sync_shmvar_vol(int vol) {
     if (vol < 0) vol = 0;
     if (vol > 20) vol = 20;
+    if (g_keyshm_ok && g_fn_set_shm) {
+        g_fn_set_shm(&g_keyshm, 0, vol);
+        return;
+    }
     if (access("/usr/trimui/bin/shmvar", X_OK) != 0) return;
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), "%d", vol);
@@ -181,6 +267,17 @@ static void sync_shmvar_vol(int vol) {
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
+}
+
+static int is_usbdsd_lock_active(void) {
+    FILE *fp = fopen("/tmp/usbaudio_usbdsd.lock", "r");
+    if (!fp) return 0;
+    int pid = 0;
+    if (fscanf(fp, "%d", &pid) != 1) pid = 0;
+    fclose(fp);
+    if (pid > 1 && kill(pid, 0) == 0) return 1;
+    unlink("/tmp/usbaudio_usbdsd.lock");
+    return 0;
 }
 
 static void osd_show_volume(int vol) {
@@ -466,10 +563,10 @@ static int dispatch_media_cmd(const char *cmd, char *target_out, size_t target_s
 }
 
 static int find_usb_card_index(void) {
-    for (int idx = 1; idx < 8; idx++) {
+    for (int idx = 0; idx < 8; idx++) {
         char path[64];
         snprintf(path, sizeof(path), "/dev/snd/controlC%d", idx);
-        if (access(path, F_OK) == 0) return idx;
+        if (access(path, F_OK) == 0 && is_usb_audio_card(idx)) return idx;
     }
     return -1;
 }
@@ -563,7 +660,7 @@ static void add_unique_rate(int *rates, int *count, int max_rates, int r) {
 
 static void parse_usb_supported_rates(int card_idx, int *rates, int *out_count, int max_rates) {
     *out_count = 0;
-    if (card_idx < 1) return;
+    if (card_idx < 0) return;
     char path[64];
     snprintf(path, sizeof(path), "/proc/asound/card%d/stream0", card_idx);
     FILE *fp = fopen(path, "r");
@@ -856,10 +953,12 @@ int main(int argc, char **argv) {
     snd_ctl_t *ctl0 = NULL;
     unsigned int numid0 = 4;
     if (open_card0_ctl(&ctl0, &numid0) < 0) {
-        log_msg("WARN: failed to open hw:0 ctl, will retry");
+        log_msg("WARN: failed to open audiocodec ctl, will retry");
     } else {
-        log_msg("Opened hw:0 ctl (digital volume numid=%u)", numid0);
+        log_msg("Opened audiocodec ctl (digital volume numid=%u)", numid0);
     }
+
+    shmvar_init();
 
     int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     int wd_snd = -1, wd_sys = -1, wd_tmp = -1, wd_input = -1;
@@ -880,11 +979,28 @@ int main(int argc, char **argv) {
     refresh_state_hid_info(&st);
 
     int last_vol = -1;
+    int last_shm_vol = -1;
+    int last_ctl_vol = -1;
     int last_muted = -1;
     int last_card = -2;
     int pre_mute_vol = 7;
     int force_sync = 1;
     int state_dirty = 0;
+
+    /* On cold boot with USB DAC as card 0, audiocodec digital volume defaults to 0 (=20/20, 0dB).
+     * Seed audiocodec from TrimUI shmvar vol first so startup never blasts full volume! */
+    {
+        int init_sv = -1;
+        if (shmvar_read_vol(&init_sv) == 0) {
+            last_shm_vol = init_sv;
+            if (ctl0) {
+                write_card0_sys_vol(ctl0, numid0, init_sv);
+                last_ctl_vol = init_sv;
+            }
+        } else if (ctl0 && read_card0_sys_vol(ctl0, numid0, &init_sv) == 0) {
+            last_ctl_vol = init_sv;
+        }
+    }
 
     /* Multi-click state machine for KEY_PLAYPAUSE (1x=toggle, 2x=next, 3x=prev) */
     const int64_t k_multiclick_ms = 380;
@@ -902,15 +1018,39 @@ int main(int argc, char **argv) {
             log_msg("Reloaded settings (curve=%d, eq=%d)", cfg.vol_curve, cfg.eq_enabled);
         }
 
+        int shm_vol = -1;
+        int shm_ok = (shmvar_read_vol(&shm_vol) == 0);
+        int ctl_vol = -1;
+        int ctl_ok = (ctl0 && read_card0_sys_vol(ctl0, numid0, &ctl_vol) == 0);
+
         int sys_vol = (last_vol >= 0) ? last_vol : 7;
-        if (ctl0) read_card0_sys_vol(ctl0, numid0, &sys_vol);
+        if (shm_ok && shm_vol != last_shm_vol) {
+            sys_vol = shm_vol;
+            last_shm_vol = shm_vol;
+            if (ctl0 && (!ctl_ok || ctl_vol != sys_vol)) {
+                write_card0_sys_vol(ctl0, numid0, sys_vol);
+            }
+            last_ctl_vol = sys_vol;
+        } else if (ctl_ok && ctl_vol != last_ctl_vol) {
+            sys_vol = ctl_vol;
+            last_ctl_vol = ctl_vol;
+            if (shm_ok && shm_vol != sys_vol) {
+                sync_shmvar_vol(sys_vol);
+                last_shm_vol = sys_vol;
+            }
+        } else if (last_vol < 0) {
+            if (shm_ok) sys_vol = shm_vol;
+            else if (ctl_ok) sys_vol = ctl_vol;
+        }
         if (sys_vol > 0) pre_mute_vol = sys_vol;
         int muted = (access("/tmp/system/muted", F_OK) == 0) || (sys_vol <= 0);
         int card_idx = find_usb_card_index();
+        int usbdsd_active = (card_idx < 0 && last_card >= 0 && is_usbdsd_lock_active());
 
-        if (force_sync || sys_vol != last_vol || muted != last_muted || card_idx != last_card) {
+        if (force_sync || sys_vol != last_vol || muted != last_muted ||
+            (!usbdsd_active && card_idx != last_card)) {
             force_sync = 0;
-            if (card_idx >= 1) {
+            if (card_idx >= 0) {
                 if (card_idx != last_card) {
                     usleep(80000); /* allow USB audio mixer node to settle */
                     hid_rescan_usb_devices();
@@ -935,8 +1075,25 @@ int main(int argc, char **argv) {
                 } else {
                     log_msg("WARN: failed to apply volume on card %d", card_idx);
                 }
+                last_card = card_idx;
+            } else if (usbdsd_active) {
+                /* Player holds USB Audio interface via usbdevfs for Native DSD256:
+                 * keep connected=true and publish updated sys_vol / target dB so
+                 * the usbdevfs backend can mirror hardware Feature Unit volume live. */
+                st.sys_vol = sys_vol;
+                st.muted = muted;
+                st.vol_curve = cfg.vol_curve;
+                if (muted || sys_vol <= 0) {
+                    st.db_cur = st.db_min;
+                } else if (cfg.vol_curve == VOL_CURVE_MATCH_SPEAKER) {
+                    double lo = (-45.0 < st.db_min) ? st.db_min : -45.0;
+                    if (lo > st.db_max) lo = st.db_min;
+                    st.db_cur = lo + ((double)(sys_vol - 1) / 19.0) * (st.db_max - lo);
+                } else {
+                    st.db_cur = st.db_min + ((double)(sys_vol - 1) / 19.0) * (st.db_max - st.db_min);
+                }
             } else {
-                if (last_card >= 1) {
+                if (last_card >= 0) {
                     log_msg("USB audio card %d disconnected", last_card);
                 }
                 char saved_last_key[48];
@@ -949,10 +1106,10 @@ int main(int argc, char **argv) {
                 snprintf(st.hid_last_key, sizeof(st.hid_last_key), "%s", saved_last_key);
                 eq_shm_set_sw_vol(0, 1.0f);
                 hid_rescan_usb_devices();
+                last_card = card_idx;
             }
             last_vol = sys_vol;
             last_muted = muted;
-            last_card = card_idx;
             refresh_state_hid_info(&st);
             write_state_json(&st);
             state_dirty = 0;
@@ -993,7 +1150,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        int poll_timeout = 500;
+        int poll_timeout = (g_keyshm_ok && (card_idx >= 0 || usbdsd_active)) ? 60 : 250;
         if (pp_clicks > 0) {
             int64_t rem = pp_deadline_ms - monotonic_ms();
             if (rem < 0) rem = 0;
@@ -1068,12 +1225,14 @@ int main(int argc, char **argv) {
 
                         if ((code == KEY_VOLUMEUP || code == KEY_VOLUMEDOWN) && (val == 1 || val == 2)) {
                             int cur = (last_vol >= 0) ? last_vol : 7;
-                            if (ctl0) read_card0_sys_vol(ctl0, numid0, &cur);
+                            if (shmvar_read_vol(&cur) != 0 && ctl0) read_card0_sys_vol(ctl0, numid0, &cur);
                             int nxt = cur + (code == KEY_VOLUMEUP ? 1 : -1);
                             if (nxt < 0) nxt = 0;
                             if (nxt > 20) nxt = 20;
                             if (ctl0) write_card0_sys_vol(ctl0, numid0, nxt);
                             sync_shmvar_vol(nxt);
+                            last_shm_vol = nxt;
+                            last_ctl_vol = nxt;
                             osd_show_volume(nxt);
                             snprintf(st.hid_last_key, sizeof(st.hid_last_key), "%s (%d/20)",
                                      code == KEY_VOLUMEUP ? "VOL+" : "VOL-", nxt);
@@ -1084,11 +1243,13 @@ int main(int argc, char **argv) {
                             state_dirty = 1;
                         } else if (code == KEY_MUTE && val == 1) {
                             int cur = (last_vol >= 0) ? last_vol : 7;
-                            if (ctl0) read_card0_sys_vol(ctl0, numid0, &cur);
+                            if (shmvar_read_vol(&cur) != 0 && ctl0) read_card0_sys_vol(ctl0, numid0, &cur);
                             int nxt = (cur > 0) ? 0 : (pre_mute_vol > 0 ? pre_mute_vol : 7);
                             if (cur > 0) pre_mute_vol = cur;
                             if (ctl0) write_card0_sys_vol(ctl0, numid0, nxt);
                             sync_shmvar_vol(nxt);
+                            last_shm_vol = nxt;
+                            last_ctl_vol = nxt;
                             osd_show_volume(nxt);
                             snprintf(st.hid_last_key, sizeof(st.hid_last_key), "%s (%d/20)",
                                      nxt == 0 ? "MUTE" : "UNMUTE", nxt);
@@ -1153,6 +1314,7 @@ int main(int argc, char **argv) {
     }
 
     hid_close_all();
+    shmvar_close();
     if (ctl0) snd_ctl_close(ctl0);
     if (inotify_fd >= 0) close(inotify_fd);
     unlink(USBEQ_DAEMON_PID);

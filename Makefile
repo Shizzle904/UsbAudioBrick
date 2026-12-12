@@ -12,7 +12,7 @@ UI_LIBS     = -lSDL2_ttf -lSDL2 -lm -lpthread
 
 DAEMON_OBJS = src/daemon.c src/eq_dsp.c src/cJSON.c
 PLUGIN_OBJS = src/pcm_usbeq.c src/eq_dsp.c src/cJSON.c
-ALSA_LIBS   = -lasound -lm -lpthread $(EXTRA_ALSA_LIBS)
+ALSA_LIBS   = -lasound -lm -lpthread -ldl $(EXTRA_ALSA_LIBS)
 
 .PHONY: all clean
 

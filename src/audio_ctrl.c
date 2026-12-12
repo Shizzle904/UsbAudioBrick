@@ -1,9 +1,11 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "audio_ctrl.h"
 #include "cJSON.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,6 +164,49 @@ static int infer_bit_depth_from_fmt(const char *fmt) {
     return 0;
 }
 
+static int probe_usb_raw_dsd_subslot(int card_idx) {
+    char link_path[96], resolved[PATH_MAX], cur[PATH_MAX];
+    snprintf(link_path, sizeof(link_path), "/sys/class/sound/card%d/device", card_idx);
+    if (!realpath(link_path, resolved)) return 0;
+    snprintf(cur, sizeof(cur), "%s", resolved);
+    char desc_path[PATH_MAX + 24];
+    int found = 0;
+    for (int depth = 0; depth < 6; depth++) {
+        snprintf(desc_path, sizeof(desc_path), "%s/descriptors", cur);
+        if (access(desc_path, R_OK) == 0) { found = 1; break; }
+        char *slash = strrchr(cur, '/');
+        if (!slash || slash == cur) break;
+        *slash = '\0';
+    }
+    if (!found) return 0;
+    FILE *fp = fopen(desc_path, "rb");
+    if (!fp) return 0;
+    unsigned char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf), fp);
+    fclose(fp);
+    int in_as = 0, cand_raw = 0, best_sub = 0;
+    size_t off = 0;
+    while (off + 2 <= n) {
+        unsigned char dlen = buf[off], dtype = buf[off + 1];
+        if (dlen < 2 || off + dlen > n) break;
+        const unsigned char *d = buf + off;
+        if (dtype == 0x04 && dlen >= 9) {
+            in_as = (d[5] == 0x01 && d[6] == 0x02 && d[7] == 0x20 && d[3] > 0);
+            cand_raw = 0;
+        } else if (in_as && dtype == 0x24) {
+            if (d[2] == 0x01 && dlen >= 11) {
+                unsigned int bm = (unsigned int)d[6] | ((unsigned int)d[7] << 8) |
+                                  ((unsigned int)d[8] << 16) | ((unsigned int)d[9] << 24);
+                if (d[5] == 1 && (bm & 0x80000000u) && d[10] == 2) cand_raw = 1;
+            } else if (cand_raw && d[2] == 0x02 && dlen >= 6) {
+                if ((d[4] == 4 || d[4] == 2) && d[4] > best_sub) best_sub = d[4];
+            }
+        }
+        off += dlen;
+    }
+    return best_sub;
+}
+
 static void trim_ws(char *s) {
     size_t l = strlen(s);
     while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r' || s[l - 1] == ' ' || s[l - 1] == '\t')) {
@@ -173,7 +218,7 @@ int audio_ctrl_get_dac_detail(const AudioSnapshot *snap, UsbDacDetail *out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
     out->card_index = -1;
-    if (!snap || !snap->connected || snap->card_index < 1) return -1;
+    if (!snap || !snap->connected || snap->card_index < 0) return -1;
 
     int card = snap->card_index;
     out->valid = 1;
@@ -223,7 +268,19 @@ int audio_ctrl_get_dac_detail(const AudioSnapshot *snap, UsbDacDetail *out) {
                 while (*p == ' ' || *p == '\t') p++;
                 snprintf(cur->format, sizeof(cur->format), "%s", p);
                 trim_ws(cur->format);
-                if (cur->bit_depth == 0) cur->bit_depth = infer_bit_depth_from_fmt(cur->format);
+                if (strstr(cur->format, "SPECIAL") && !strstr(cur->format, "DSD")) {
+                    int sub = probe_usb_raw_dsd_subslot(card);
+                    if (sub == 4 || sub == 2) {
+                        snprintf(cur->format, sizeof(cur->format),
+                                 (sub == 4) ? "DSD_U32_BE (USB)" : "DSD_U16_BE (USB)");
+                        cur->bit_depth = 1;
+                    }
+                }
+                if (strstr(cur->format, "DSD")) {
+                    cur->bit_depth = 1;
+                } else if (cur->bit_depth == 0) {
+                    cur->bit_depth = infer_bit_depth_from_fmt(cur->format);
+                }
             } else if ((p = strstr(line, "Channels:")) != NULL) {
                 cur->channels = atoi(p + 9);
             } else if ((p = strstr(line, "Bits:")) != NULL) {

@@ -616,6 +616,15 @@ static int resolve_card_index(snd_config_t *n) {
     return -1;
 }
 
+static int is_usb_audio_card(int card_idx) {
+    if (card_idx < 0) return 0;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/asound/card%d/usbid", card_idx);
+    if (access(p, F_OK) == 0) return 1;
+    snprintf(p, sizeof(p), "/proc/asound/card%d/stream0", card_idx);
+    return (access(p, F_OK) == 0) ? 1 : 0;
+}
+
 extern int _snd_pcm_hw_open(snd_pcm_t **pcmp, const char *name,
                             snd_config_t *root, snd_config_t *conf,
                             snd_pcm_stream_t stream, int mode);
@@ -651,8 +660,8 @@ SND_PCM_PLUGIN_DEFINE_FUNC(usbeq) {
         return -EINVAL;
     }
 
-    /* Passthrough directly to hw for capture streams or card 0 (built-in codec) */
-    if (stream != SND_PCM_STREAM_PLAYBACK || card_idx <= 0) {
+    /* Passthrough directly to hw for capture streams or non-USB cards (e.g. built-in audiocodec) */
+    if (stream != SND_PCM_STREAM_PLAYBACK || !is_usb_audio_card(card_idx)) {
         err = snd_config_search(sconf, "pcm", &pcm_conf);
         if (err < 0 || !pcm_conf) {
             SNDERR("usbeq: slave.pcm is not defined");
