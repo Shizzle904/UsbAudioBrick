@@ -8,6 +8,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/input.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -17,7 +19,9 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -77,15 +81,16 @@ static int write_pid_file(void) {
 /* TrimUI Brick card 0 digital volume bijection:
  * vol 0 -> 63; vol 1..20 -> (20 - vol) * 38 / 20
  */
+static const int k_card0_vol_table[21] = {
+    63, 36, 34, 32, 30, 28, 26, 24, 22, 20,
+    19, 17, 15, 13, 11,  9,  7,  5,  3,  1, 0
+};
+
 static int map_card0_raw_to_vol(long raw) {
-    static const int table[21] = {
-        63, 36, 34, 32, 30, 28, 26, 24, 22, 20,
-        19, 17, 15, 13, 11,  9,  7,  5,  3,  1, 0
-    };
     int best_vol = 0;
     long best_diff = 100000;
     for (int v = 0; v <= 20; v++) {
-        long d = raw - table[v];
+        long d = raw - k_card0_vol_table[v];
         if (d < 0) d = -d;
         if (d < best_diff) {
             best_diff = d;
@@ -141,6 +146,325 @@ static int read_card0_sys_vol(snd_ctl_t *ctl, unsigned int numid, int *out_vol) 
     return 0;
 }
 
+static int write_card0_sys_vol(snd_ctl_t *ctl, unsigned int numid, int vol) {
+    if (!ctl) return -1;
+    if (vol < 0) vol = 0;
+    if (vol > 20) vol = 20;
+    snd_ctl_elem_id_t *id;
+    snd_ctl_elem_value_t *val;
+    snd_ctl_elem_id_alloca(&id);
+    snd_ctl_elem_value_alloca(&val);
+    snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
+    snd_ctl_elem_id_set_numid(id, numid);
+    snd_ctl_elem_value_set_id(val, id);
+    snd_ctl_elem_value_set_integer(val, 0, k_card0_vol_table[vol]);
+    return (snd_ctl_elem_write(ctl, val) < 0) ? -1 : 0;
+}
+
+static void sync_shmvar_vol(int vol) {
+    if (vol < 0) vol = 0;
+    if (vol > 20) vol = 20;
+    if (access("/usr/trimui/bin/shmvar", X_OK) != 0) return;
+    char vbuf[16];
+    snprintf(vbuf, sizeof(vbuf), "%d", vol);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        execl("/usr/trimui/bin/shmvar", "shmvar", "vol", vbuf, (char *)NULL);
+        _exit(127);
+    } else if (pid > 0) {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+}
+
+static void osd_show_volume(int vol) {
+    if (access("/tmp/trimui_osd", W_OK) != 0) return;
+    FILE *fp = fopen("/tmp/trimui_osd/osd_toast_msg", "w");
+    if (!fp) return;
+    fprintf(fp,
+            "{\n"
+            "  \"type\":\"volume\",\n"
+            "  \"id\":\"com.trimui.osd.msg.volumeglobal\",\n"
+            "  \"duration\":1000,\n"
+            "  \"size\":0,\n"
+            "  \"x\":40,\n"
+            "  \"y\":80,\n"
+            "  \"w\":300,\n"
+            "  \"h\":80,\n"
+            "  \"message\":\"%d / 20\",\n"
+            "  \"font\":\"\",\n"
+            "  \"bg\":\"\",\n"
+            "  \"icon\":\"\",\n"
+            "  \"fontsize\":24,\n"
+            "  \"fontcolor\":\"FFFFFFFF\"\n"
+            "}\n",
+            vol);
+    fclose(fp);
+}
+
+static void osd_show_dac_toast(const char *msg) {
+    if (!msg || !msg[0] || access("/tmp/trimui_osd", W_OK) != 0) return;
+    FILE *fp = fopen("/tmp/trimui_osd/osd_toast_msg", "w");
+    if (!fp) return;
+    fprintf(fp,
+            "{\n"
+            "  \"type\":\"default\",\n"
+            "  \"id\":\"com.usbaudio.osd.dacbtn\",\n"
+            "  \"duration\":900,\n"
+            "  \"size\":0,\n"
+            "  \"x\":362,\n"
+            "  \"y\":620,\n"
+            "  \"w\":300,\n"
+            "  \"h\":68,\n"
+            "  \"message\":\"%s\",\n"
+            "  \"font\":\"\",\n"
+            "  \"bg\":\"\",\n"
+            "  \"icon\":\"\",\n"
+            "  \"fontsize\":22,\n"
+            "  \"fontcolor\":\"FFFFFFFF\"\n"
+            "}\n",
+            msg);
+    fclose(fp);
+}
+
+/* ============================ USB DAC HID button capture ============================ */
+#define MAX_HID_FDS 4
+#ifndef KEY_VOICECOMMAND
+#define KEY_VOICECOMMAND 582
+#endif
+
+typedef struct {
+    int            fd;
+    int            grabbed;
+    char           dev_name[32];
+    char           name[128];
+    unsigned short vid;
+    unsigned short pid;
+} HidDevice;
+
+static HidDevice g_hids[MAX_HID_FDS];
+
+static void hid_init_slots(void) {
+    for (int i = 0; i < MAX_HID_FDS; i++) {
+        memset(&g_hids[i], 0, sizeof(g_hids[i]));
+        g_hids[i].fd = -1;
+    }
+}
+
+static void hid_close_slot(int idx) {
+    if (idx < 0 || idx >= MAX_HID_FDS) return;
+    if (g_hids[idx].fd >= 0) {
+        if (g_hids[idx].grabbed) {
+            ioctl(g_hids[idx].fd, EVIOCGRAB, (void *)0);
+        }
+        close(g_hids[idx].fd);
+        log_msg("[HID] Closed %s (%s)", g_hids[idx].dev_name, g_hids[idx].name);
+    }
+    memset(&g_hids[idx], 0, sizeof(g_hids[idx]));
+    g_hids[idx].fd = -1;
+}
+
+static void hid_close_all(void) {
+    for (int i = 0; i < MAX_HID_FDS; i++) {
+        hid_close_slot(i);
+    }
+}
+
+static int ev_test_bit(int bit, const unsigned long *arr, size_t nbytes) {
+    size_t bits_per_long = sizeof(unsigned long) * 8;
+    size_t idx = (size_t)bit / bits_per_long;
+    if ((idx + 1) * sizeof(unsigned long) > nbytes) return 0;
+    return (arr[idx] & (1UL << ((size_t)bit % bits_per_long))) != 0;
+}
+
+static int is_usb_sysfs_input(const char *ev_name) {
+    char link_path[320];
+    char resolved[PATH_MAX];
+    snprintf(link_path, sizeof(link_path), "/sys/class/input/%.255s/device", ev_name);
+    if (!realpath(link_path, resolved)) return 0;
+    return (strstr(resolved, "/usb") != NULL) ? 1 : 0;
+}
+
+static int hid_already_open(const char *ev_name) {
+    for (int i = 0; i < MAX_HID_FDS; i++) {
+        if (g_hids[i].fd >= 0 && strcmp(g_hids[i].dev_name, ev_name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int hid_rescan_usb_devices(void) {
+    int changed = 0;
+    /* Drop any device whose node disappeared */
+    for (int i = 0; i < MAX_HID_FDS; i++) {
+        if (g_hids[i].fd >= 0) {
+            char p[64];
+            snprintf(p, sizeof(p), "/dev/input/%s", g_hids[i].dev_name);
+            if (access(p, F_OK) != 0) {
+                hid_close_slot(i);
+                changed = 1;
+            }
+        }
+    }
+
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return changed;
+
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "event", 5) != 0) continue;
+        if (de->d_name[5] < '0' || de->d_name[5] > '9') continue;
+        if (hid_already_open(de->d_name)) continue;
+        if (!is_usb_sysfs_input(de->d_name)) continue;
+
+        int slot = -1;
+        for (int i = 0; i < MAX_HID_FDS; i++) {
+            if (g_hids[i].fd < 0) { slot = i; break; }
+        }
+        if (slot < 0) break;
+
+        char dev_path[280];
+        snprintf(dev_path, sizeof(dev_path), "/dev/input/%s", de->d_name);
+        int fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        struct input_id id;
+        memset(&id, 0, sizeof(id));
+        if (ioctl(fd, EVIOCGID, &id) < 0 || id.bustype != BUS_USB) {
+            close(fd);
+            continue;
+        }
+
+        unsigned long keybits[(KEY_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)];
+        memset(keybits, 0, sizeof(keybits));
+        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) < 0) {
+            close(fd);
+            continue;
+        }
+
+        /* Must declare media/volume Consumer Control keys and NOT be a full QWERTY keyboard */
+        int has_media = ev_test_bit(KEY_VOLUMEUP, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_VOLUMEDOWN, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_MUTE, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_PLAYPAUSE, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_PLAY, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_PAUSE, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_NEXTSONG, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_PREVIOUSSONG, keybits, sizeof(keybits)) ||
+                        ev_test_bit(KEY_STOPCD, keybits, sizeof(keybits));
+        int is_qwerty = ev_test_bit(KEY_A, keybits, sizeof(keybits)) &&
+                        ev_test_bit(KEY_ENTER, keybits, sizeof(keybits)) &&
+                        ev_test_bit(KEY_SPACE, keybits, sizeof(keybits));
+        if (!has_media || is_qwerty) {
+            close(fd);
+            continue;
+        }
+
+        char name[128] = "USB Audio HID";
+        ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+        name[sizeof(name) - 1] = '\0';
+
+        int grabbed = (ioctl(fd, EVIOCGRAB, (void *)1) == 0) ? 1 : 0;
+
+        g_hids[slot].fd = fd;
+        g_hids[slot].grabbed = grabbed;
+        snprintf(g_hids[slot].dev_name, sizeof(g_hids[slot].dev_name), "%.31s", de->d_name);
+        snprintf(g_hids[slot].name, sizeof(g_hids[slot].name), "%s", name);
+        g_hids[slot].vid = id.vendor;
+        g_hids[slot].pid = id.product;
+
+        log_msg("[HID] Attached %s (%s, %04x:%04x, grab=%d)",
+                g_hids[slot].dev_name, g_hids[slot].name,
+                g_hids[slot].vid, g_hids[slot].pid, grabbed);
+        changed = 1;
+    }
+    closedir(dir);
+    return changed;
+}
+
+static int pid_file_alive_match(const char *pid_path, const char *cmdline_substr) {
+    FILE *fp = fopen(pid_path, "r");
+    if (!fp) return 0;
+    int pid = 0;
+    if (fscanf(fp, "%d", &pid) != 1) pid = 0;
+    fclose(fp);
+    if (pid <= 1 || kill(pid, 0) != 0) return 0;
+    if (!cmdline_substr || !cmdline_substr[0]) return 1;
+
+    char cpath[64];
+    snprintf(cpath, sizeof(cpath), "/proc/%d/cmdline", pid);
+    fp = fopen(cpath, "rb");
+    if (!fp) return 0;
+    char buf[256];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+    buf[n] = '\0';
+    return (strstr(buf, cmdline_substr) != NULL) ? 1 : 0;
+}
+
+static int send_fifo_cmd_nonblock(const char *fifo_path, const char *cmd) {
+    int fd = open(fifo_path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char msg[64];
+    int len = snprintf(msg, sizeof(msg), "%s\n", cmd);
+    int ok = 0;
+    if (len > 0) {
+        ssize_t w = write(fd, msg, (size_t)len);
+        if (w == (ssize_t)len) ok = 1;
+    }
+    close(fd);
+    return ok;
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int dispatch_media_cmd(const char *cmd, char *target_out, size_t target_sz) {
+    if (target_out && target_sz > 0) target_out[0] = '\0';
+
+    /* 1. SonataBrick / Vibe in foreground (/tmp/vibe.ui present) */
+    if (access("/tmp/vibe.ui", F_OK) == 0 && pid_file_alive_match("/tmp/vibe.pid", "vibe")) {
+        if (send_fifo_cmd_nonblock("/tmp/vibe.ctl", cmd)) {
+            if (target_out) snprintf(target_out, target_sz, "SonataBrick");
+            return 1;
+        }
+    }
+    /* 2. KikoeruBrick (/tmp/kikoeru.pid + /tmp/kikoeru.ctl) */
+    if (access("/tmp/kikoeru.ctl", F_OK) == 0 &&
+        (pid_file_alive_match("/tmp/kikoeru.pid", "kikoeru") || access("/tmp/kikoeru.pid", F_OK) != 0)) {
+        if (send_fifo_cmd_nonblock("/tmp/kikoeru.ctl", cmd)) {
+            if (target_out) snprintf(target_out, target_sz, "KikoeruBrick");
+            return 1;
+        }
+    }
+    /* 3. JellyfinBrick (/tmp/jellyfin.ctl, if present) */
+    if (access("/tmp/jellyfin.ctl", F_OK) == 0) {
+        if (send_fifo_cmd_nonblock("/tmp/jellyfin.ctl", cmd)) {
+            if (target_out) snprintf(target_out, target_sz, "JellyfinBrick");
+            return 1;
+        }
+    }
+    /* 4. SonataBrick / Vibe running in background */
+    if (pid_file_alive_match("/tmp/vibe.pid", "vibe")) {
+        if (send_fifo_cmd_nonblock("/tmp/vibe.ctl", cmd)) {
+            if (target_out) snprintf(target_out, target_sz, "SonataBrick");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int find_usb_card_index(void) {
     for (int idx = 1; idx < 8; idx++) {
         char path[64];
@@ -192,7 +516,40 @@ typedef struct {
     int   vol_curve;
     int   supported_rates[MAX_SUPPORTED_RATES];
     int   num_supported_rates;
+    int   hid_connected;
+    char  hid_dev[32];
+    char  hid_name[128];
+    char  hid_last_key[48];
 } DaemonState;
+
+static void refresh_state_hid_info(DaemonState *st) {
+    st->hid_connected = 0;
+    st->hid_dev[0] = '\0';
+    st->hid_name[0] = '\0';
+    for (int i = 0; i < MAX_HID_FDS; i++) {
+        if (g_hids[i].fd >= 0) {
+            st->hid_connected = 1;
+            snprintf(st->hid_dev, sizeof(st->hid_dev), "%s", g_hids[i].dev_name);
+            snprintf(st->hid_name, sizeof(st->hid_name), "%s", g_hids[i].name);
+            break;
+        }
+    }
+}
+
+static void fire_media_action(const char *cmd, const char *kname, const char *toast,
+                              const char *dev_name, DaemonState *st) {
+    char target[32] = "";
+    int dispatched = dispatch_media_cmd(cmd, target, sizeof(target));
+    if (dispatched) {
+        snprintf(st->hid_last_key, sizeof(st->hid_last_key), "%s -> %s", kname, target);
+        log_msg("[HID] %s (%s) -> %s (%s)", kname, dev_name ? dev_name : "hid", target, cmd);
+        osd_show_dac_toast(toast);
+    } else {
+        snprintf(st->hid_last_key, sizeof(st->hid_last_key), "%s (无活动播放器)", kname);
+        log_msg("[HID] %s (%s) -> no active player ctl", kname, dev_name ? dev_name : "hid");
+        osd_show_dac_toast("DAC 按键: 未检测到播放器");
+    }
+}
 
 static void add_unique_rate(int *rates, int *count, int max_rates, int r) {
     if (r < 8000 || r > 384000) return;
@@ -446,6 +803,10 @@ static void write_state_json(const DaemonState *st) {
         cJSON_AddItemToArray(rates_arr, cJSON_CreateNumber(st->supported_rates[i]));
     }
     cJSON_AddItemToObject(root, "supported_rates", rates_arr);
+    cJSON_AddBoolToObject(root, "hid_connected", st->hid_connected ? 1 : 0);
+    cJSON_AddStringToObject(root, "hid_dev", st->hid_dev);
+    cJSON_AddStringToObject(root, "hid_name", st->hid_name);
+    cJSON_AddStringToObject(root, "hid_last_key", st->hid_last_key);
 
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -499,22 +860,35 @@ int main(int argc, char **argv) {
     }
 
     int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    int wd_snd = -1, wd_sys = -1, wd_tmp = -1;
+    int wd_snd = -1, wd_sys = -1, wd_tmp = -1, wd_input = -1;
     if (inotify_fd >= 0) {
         wd_snd = inotify_add_watch(inotify_fd, "/dev/snd", IN_CREATE | IN_DELETE);
+        wd_input = inotify_add_watch(inotify_fd, "/dev/input", IN_CREATE | IN_DELETE | IN_ATTRIB);
         mkdir("/tmp/system", 0755);
         wd_sys = inotify_add_watch(inotify_fd, "/tmp/system", IN_CREATE | IN_DELETE | IN_MOVED_TO);
         wd_tmp = inotify_add_watch(inotify_fd, "/tmp", IN_CREATE | IN_MOVED_TO);
     }
 
+    hid_init_slots();
+    hid_rescan_usb_devices();
+
     DaemonState st;
     memset(&st, 0, sizeof(st));
     st.card_idx = -1;
+    refresh_state_hid_info(&st);
 
     int last_vol = -1;
     int last_muted = -1;
     int last_card = -2;
+    int pre_mute_vol = 7;
     int force_sync = 1;
+    int state_dirty = 0;
+
+    /* Multi-click state machine for KEY_PLAYPAUSE (1x=toggle, 2x=next, 3x=prev) */
+    const int64_t k_multiclick_ms = 380;
+    int     pp_clicks = 0;
+    int64_t pp_deadline_ms = 0;
+    char    pp_dev[32] = "";
 
     while (g_running) {
         if (!ctl0) open_card0_ctl(&ctl0, &numid0);
@@ -528,6 +902,7 @@ int main(int argc, char **argv) {
 
         int sys_vol = (last_vol >= 0) ? last_vol : 7;
         if (ctl0) read_card0_sys_vol(ctl0, numid0, &sys_vol);
+        if (sys_vol > 0) pre_mute_vol = sys_vol;
         int muted = (access("/tmp/system/muted", F_OK) == 0) || (sys_vol <= 0);
         int card_idx = find_usb_card_index();
 
@@ -536,6 +911,7 @@ int main(int argc, char **argv) {
             if (card_idx >= 1) {
                 if (card_idx != last_card) {
                     usleep(80000); /* allow USB audio mixer node to settle */
+                    hid_rescan_usb_devices();
                 }
                 int rc = apply_usb_card_volume(card_idx, sys_vol, muted, cfg.vol_curve, &st);
                 if (rc != 0) {
@@ -561,21 +937,31 @@ int main(int argc, char **argv) {
                 if (last_card >= 1) {
                     log_msg("USB audio card %d disconnected", last_card);
                 }
+                char saved_last_key[48];
+                snprintf(saved_last_key, sizeof(saved_last_key), "%s", st.hid_last_key);
                 memset(&st, 0, sizeof(st));
                 st.card_idx = -1;
                 st.sys_vol = sys_vol;
                 st.muted = muted;
                 st.vol_curve = cfg.vol_curve;
+                snprintf(st.hid_last_key, sizeof(st.hid_last_key), "%s", saved_last_key);
                 eq_shm_set_sw_vol(0, 1.0f);
+                hid_rescan_usb_devices();
             }
             last_vol = sys_vol;
             last_muted = muted;
             last_card = card_idx;
+            refresh_state_hid_info(&st);
             write_state_json(&st);
+            state_dirty = 0;
+        } else if (state_dirty) {
+            refresh_state_hid_info(&st);
+            write_state_json(&st);
+            state_dirty = 0;
         }
 
         /* Build pollfd list */
-        struct pollfd fds[8];
+        struct pollfd fds[16];
         nfds_t nfds = 0;
         int ctl_nfds = 0;
         if (ctl0) {
@@ -586,15 +972,33 @@ int main(int argc, char **argv) {
             }
         }
         int ino_slot = -1;
-        if (inotify_fd >= 0 && nfds < 8) {
+        if (inotify_fd >= 0 && nfds < 16) {
             ino_slot = (int)nfds;
             fds[nfds].fd = inotify_fd;
             fds[nfds].events = POLLIN;
             fds[nfds].revents = 0;
             nfds++;
         }
+        int hid_poll_slot[MAX_HID_FDS];
+        for (int i = 0; i < MAX_HID_FDS; i++) {
+            hid_poll_slot[i] = -1;
+            if (g_hids[i].fd >= 0 && nfds < 16) {
+                hid_poll_slot[i] = (int)nfds;
+                fds[nfds].fd = g_hids[i].fd;
+                fds[nfds].events = POLLIN;
+                fds[nfds].revents = 0;
+                nfds++;
+            }
+        }
 
-        int pr = poll(fds, nfds, 500);
+        int poll_timeout = 500;
+        if (pp_clicks > 0) {
+            int64_t rem = pp_deadline_ms - monotonic_ms();
+            if (rem < 0) rem = 0;
+            if (rem < poll_timeout) poll_timeout = (int)rem;
+        }
+
+        int pr = poll(fds, nfds, poll_timeout);
         if (pr > 0) {
             if (ctl0 && ctl_nfds > 0) {
                 unsigned short rev = 0;
@@ -610,6 +1014,7 @@ int main(int argc, char **argv) {
             if (ino_slot >= 0 && (fds[ino_slot].revents & POLLIN)) {
                 char ibuf[1024];
                 ssize_t n;
+                int need_hid_rescan = 0;
                 while ((n = read(inotify_fd, ibuf, sizeof(ibuf))) > 0) {
                     ssize_t off = 0;
                     while (off < n) {
@@ -623,14 +1028,129 @@ int main(int argc, char **argv) {
                             }
                         } else if (ie->wd == wd_snd || ie->wd == wd_sys) {
                             force_sync = 1;
+                            if (ie->wd == wd_snd) need_hid_rescan = 1;
+                        } else if (ie->wd == wd_input) {
+                            need_hid_rescan = 1;
                         }
                         off += (ssize_t)(sizeof(struct inotify_event) + ie->len);
                     }
                 }
+                if (need_hid_rescan) {
+                    usleep(50000);
+                    if (hid_rescan_usb_devices()) state_dirty = 1;
+                }
             }
+
+            /* Handle USB DAC HID input events */
+            for (int i = 0; i < MAX_HID_FDS; i++) {
+                int ps = hid_poll_slot[i];
+                if (ps < 0 || g_hids[i].fd < 0) continue;
+                short rev = fds[ps].revents;
+                if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    hid_close_slot(i);
+                    pp_clicks = 0;
+                    pp_deadline_ms = 0;
+                    state_dirty = 1;
+                    continue;
+                }
+                if (!(rev & POLLIN)) continue;
+
+                struct input_event iev[16];
+                ssize_t nr;
+                while ((nr = read(g_hids[i].fd, iev, sizeof(iev))) > 0) {
+                    size_t cnt = (size_t)nr / sizeof(struct input_event);
+                    for (size_t k = 0; k < cnt; k++) {
+                        if (iev[k].type != EV_KEY) continue;
+                        unsigned short code = iev[k].code;
+                        int val = iev[k].value;
+
+                        if ((code == KEY_VOLUMEUP || code == KEY_VOLUMEDOWN) && (val == 1 || val == 2)) {
+                            int cur = (last_vol >= 0) ? last_vol : 7;
+                            if (ctl0) read_card0_sys_vol(ctl0, numid0, &cur);
+                            int nxt = cur + (code == KEY_VOLUMEUP ? 1 : -1);
+                            if (nxt < 0) nxt = 0;
+                            if (nxt > 20) nxt = 20;
+                            if (ctl0) write_card0_sys_vol(ctl0, numid0, nxt);
+                            sync_shmvar_vol(nxt);
+                            osd_show_volume(nxt);
+                            snprintf(st.hid_last_key, sizeof(st.hid_last_key), "%s (%d/20)",
+                                     code == KEY_VOLUMEUP ? "VOL+" : "VOL-", nxt);
+                            log_msg("[HID] %s (%s) -> sys_vol %d/20",
+                                    code == KEY_VOLUMEUP ? "KEY_VOLUMEUP" : "KEY_VOLUMEDOWN",
+                                    g_hids[i].dev_name, nxt);
+                            force_sync = 1;
+                            state_dirty = 1;
+                        } else if (code == KEY_MUTE && val == 1) {
+                            int cur = (last_vol >= 0) ? last_vol : 7;
+                            if (ctl0) read_card0_sys_vol(ctl0, numid0, &cur);
+                            int nxt = (cur > 0) ? 0 : (pre_mute_vol > 0 ? pre_mute_vol : 7);
+                            if (cur > 0) pre_mute_vol = cur;
+                            if (ctl0) write_card0_sys_vol(ctl0, numid0, nxt);
+                            sync_shmvar_vol(nxt);
+                            osd_show_volume(nxt);
+                            snprintf(st.hid_last_key, sizeof(st.hid_last_key), "%s (%d/20)",
+                                     nxt == 0 ? "MUTE" : "UNMUTE", nxt);
+                            log_msg("[HID] KEY_MUTE (%s) -> sys_vol %d/20", g_hids[i].dev_name, nxt);
+                            force_sync = 1;
+                            state_dirty = 1;
+                        } else if (code == KEY_PLAYPAUSE && val == 1) {
+                            pp_clicks++;
+                            snprintf(pp_dev, sizeof(pp_dev), "%s", g_hids[i].dev_name);
+                            if (pp_clicks >= 3) {
+                                fire_media_action("prev", "3x PLAY/PAUSE (PREV)", "DAC: 上一曲", pp_dev, &st);
+                                pp_clicks = 0;
+                                pp_deadline_ms = 0;
+                                state_dirty = 1;
+                            } else {
+                                pp_deadline_ms = monotonic_ms() + k_multiclick_ms;
+                            }
+                        } else if ((code == KEY_PLAY || code == KEY_PAUSE ||
+                                    code == KEY_STOPCD || code == KEY_NEXTSONG || code == KEY_PREVIOUSSONG) &&
+                                   val == 1) {
+                            const char *cmd = "toggle";
+                            const char *kname = "PLAY/PAUSE";
+                            const char *toast = "DAC: 播放 / 暂停";
+                            if (code == KEY_PLAY) {
+                                cmd = "play"; kname = "PLAY"; toast = "DAC: 播放";
+                            } else if (code == KEY_PAUSE || code == KEY_STOPCD) {
+                                cmd = "pause"; kname = "PAUSE"; toast = "DAC: 暂停";
+                            } else if (code == KEY_NEXTSONG) {
+                                cmd = "next"; kname = "NEXT"; toast = "DAC: 下一曲";
+                            } else if (code == KEY_PREVIOUSSONG) {
+                                cmd = "prev"; kname = "PREV"; toast = "DAC: 上一曲";
+                            }
+                            fire_media_action(cmd, kname, toast, g_hids[i].dev_name, &st);
+                            state_dirty = 1;
+                        } else if (val == 1) {
+                            snprintf(st.hid_last_key, sizeof(st.hid_last_key), "KEY_%u", (unsigned)code);
+                            log_msg("[HID] Unmapped key code=%u (%s)", (unsigned)code, g_hids[i].dev_name);
+                            state_dirty = 1;
+                        }
+                    }
+                }
+                if (nr == 0 || (nr < 0 && errno != EAGAIN && errno != EINTR)) {
+                    hid_close_slot(i);
+                    pp_clicks = 0;
+                    pp_deadline_ms = 0;
+                    state_dirty = 1;
+                }
+            }
+        }
+
+        /* Flush pending KEY_PLAYPAUSE multi-click once window expires */
+        if (pp_clicks > 0 && monotonic_ms() >= pp_deadline_ms) {
+            if (pp_clicks == 1) {
+                fire_media_action("toggle", "1x PLAY/PAUSE", "DAC: 播放 / 暂停", pp_dev, &st);
+            } else {
+                fire_media_action("next", "2x PLAY/PAUSE (NEXT)", "DAC: 下一曲", pp_dev, &st);
+            }
+            pp_clicks = 0;
+            pp_deadline_ms = 0;
+            state_dirty = 1;
         }
     }
 
+    hid_close_all();
     if (ctl0) snd_ctl_close(ctl0);
     if (inotify_fd >= 0) close(inotify_fd);
     unlink(USBEQ_DAEMON_PID);

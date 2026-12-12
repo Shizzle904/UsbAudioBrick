@@ -582,9 +582,9 @@ static void draw_dac_tab(void) {
         return;
     }
 
-    /* Hardware summary card (y = 76..218) */
-    ui_fill_round(24, 76, WIN_W - 48, 142, 14, COL_PANEL);
-    ui_rect_outline(24, 76, WIN_W - 48, 142, 1, COL_ACCENT);
+    /* Hardware summary card (y = 76..244) */
+    ui_fill_round(24, 76, WIN_W - 48, 168, 14, COL_PANEL);
+    ui_rect_outline(24, 76, WIN_W - 48, 168, 1, COL_ACCENT);
 
     char h1[160], h1r[64], h2[180], h3[180];
     snprintf(h1, sizeof(h1), "设备: %s", g_dac_detail.card_name[0] ? g_dac_detail.card_name : "USB Audio DAC");
@@ -628,23 +628,41 @@ static void draw_dac_tab(void) {
     }
     ui_draw_text(F_XS, all_sr, 44, 184, WIN_W - 88, ALIGN_LEFT, COL_ACCENT);
 
+    char hid_line[320];
+    if (g_snap.hid_connected) {
+        if (g_snap.hid_last_key[0]) {
+            snprintf(hid_line, sizeof(hid_line), "HID 实体按键捕获: 已连接 (%s · %s) · 最近: %s",
+                     g_snap.hid_name[0] ? g_snap.hid_name : "USB HID",
+                     g_snap.hid_dev[0] ? g_snap.hid_dev : "event",
+                     g_snap.hid_last_key);
+        } else {
+            snprintf(hid_line, sizeof(hid_line), "HID 实体按键: 已连接 (%s · %s) · 音量 / 1x暂停 2x下一曲 3x上一曲",
+                     g_snap.hid_name[0] ? g_snap.hid_name : "USB HID",
+                     g_snap.hid_dev[0] ? g_snap.hid_dev : "event");
+        }
+    } else {
+        snprintf(hid_line, sizeof(hid_line), "HID 实体按键捕获: 未检测到 USB HID 按键接口");
+    }
+    ui_draw_text(F_XS, hid_line, 44, 212, WIN_W - 88, ALIGN_LEFT,
+                 g_snap.hid_connected ? COL_BLUE : COL_DIM);
+
     char sec[96];
     snprintf(sec, sizeof(sec), "支持的全部播放格式、采样率与 PCM 比特率 (共 %d 组 Altset)", g_dac_detail.num_altsets);
-    ui_draw_text(F_XS, sec, 28, 228, WIN_W - 56, ALIGN_LEFT, COL_GRAY);
+    ui_draw_text(F_XS, sec, 28, 252, WIN_W - 56, ALIGN_LEFT, COL_GRAY);
 
     const int vis = 4;
     if (g_dac_detail.num_altsets == 0) {
-        ui_fill_round(24, 260, WIN_W - 48, 80, 12, COL_CARD);
+        ui_fill_round(24, 282, WIN_W - 48, 80, 12, COL_CARD);
         ui_draw_text(F_S, "未能从 /proc/asound/cardN/stream0 解析到 Altset 信息",
-                     WIN_W / 2, 286, WIN_W - 96, ALIGN_CENTER, COL_DIM);
+                     WIN_W / 2, 308, WIN_W - 96, ALIGN_CENTER, COL_DIM);
     } else {
         for (int r = 0; r < vis; r++) {
             int idx = g_dac_scroll + r;
             if (idx >= g_dac_detail.num_altsets) break;
             const UsbDacAltset *a = &g_dac_detail.altsets[idx];
-            int cy = 260 + r * 110;
-            ui_fill_round(24, cy, WIN_W - 64, 100, 12, COL_CARD);
-            ui_rect_outline(24, cy, WIN_W - 64, 100, 1, (SDL_Color){ 48, 58, 82, 255 });
+            int cy = 282 + r * 106;
+            ui_fill_round(24, cy, WIN_W - 64, 98, 12, COL_CARD);
+            ui_rect_outline(24, cy, WIN_W - 64, 98, 1, (SDL_Color){ 48, 58, 82, 255 });
 
             char title[128], br_range[96] = "";
             int ch = (a->channels > 0) ? a->channels : 2;
@@ -698,7 +716,7 @@ static void draw_dac_tab(void) {
             ui_draw_text(F_XS, br_detail,  42, cy + 70, WIN_W - 100, ALIGN_LEFT, COL_GRAY);
         }
         if (g_dac_detail.num_altsets > vis) {
-            draw_scrollbar(WIN_W - 26, 260, 8, vis * 110 - 10,
+            draw_scrollbar(WIN_W - 26, 282, 8, vis * 106 - 8,
                            g_dac_scroll, vis, g_dac_detail.num_altsets, COL_ACCENT);
         }
     }

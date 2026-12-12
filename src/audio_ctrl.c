@@ -132,6 +132,16 @@ void audio_ctrl_poll(AudioSnapshot *snap) {
         }
     }
 
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_connected");
+    if (cJSON_IsBool(v)) snap->hid_connected = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) snap->hid_connected = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_dev");
+    if (cJSON_IsString(v) && v->valuestring) snprintf(snap->hid_dev, sizeof(snap->hid_dev), "%s", v->valuestring);
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_name");
+    if (cJSON_IsString(v) && v->valuestring) snprintf(snap->hid_name, sizeof(snap->hid_name), "%s", v->valuestring);
+    v = cJSON_GetObjectItemCaseSensitive(root, "hid_last_key");
+    if (cJSON_IsString(v) && v->valuestring) snprintf(snap->hid_last_key, sizeof(snap->hid_last_key), "%s", v->valuestring);
+
     cJSON_Delete(root);
 }
 

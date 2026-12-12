@@ -30,6 +30,10 @@ typedef struct {
     int    asound_hooked;
     int    supported_rates[USBAUDIO_MAX_RATES];
     int    num_supported_rates;
+    int    hid_connected;
+    char   hid_dev[32];
+    char   hid_name[128];
+    char   hid_last_key[48];
 } AudioSnapshot;
 
 typedef struct {

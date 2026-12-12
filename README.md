@@ -24,6 +24,7 @@
   - `耳机全量程 dB`：将系统 `1~20` 级线性映射到 USB DAC 自身完整的硬件 dB 范围。
   - `硬件线性百分比`：按硬件 Mixer 原始整型范围 `0%~100%` 线性映射。
 - **软件音量降级（Software Fallback）**：遇到不暴露硬件 Playback Volume 控件的 Type-C 耳机/转接线时，自动切换为软件音量模式，通过共享内存由 ALSA EQ 插件完成 `-45 dB ~ 0 dB` 增益衰减。
+- **USB DAC / 线控 HID 实体按键捕获**：守护进程通过 `inotify` 自动发现并独占接管 USB 音频 HID 输入设备（`/dev/input/event*`），支持 `KEY_VOLUMEUP`/`KEY_VOLUMEDOWN`/`KEY_MUTE` 同步调节系统音量与原生 OSD，以及 `KEY_PLAYPAUSE`（`M` 键）多击控制（**单击播放/暂停、双击下一曲、三击上一曲**）并按前台优先级自动联动 `SonataBrick`、 `KikoeruBrick` 等播放器。
 
 ### 2. 系统级 10 段 ALSA EQ 插件与无损备份还原
 - **全局生效（`pcm.!hw` + `pcm.!plughw`）**：插件安装至 `/usr/lib/alsa-lib/libasound_module_pcm_usbeq.so`，并在 `/etc/asound.conf` 中同时接管 `pcm.!hw` 与 `pcm.!plughw`（`type usbeq`），对所有通过 ALSA `hw:1+` 或 `plughw:1+` 播放的应用（如 MainUI、各类模拟器、[KikoeruBrick](https://github.com/Shizzle904/KikoeruBrick)、Vibe 等）均全局生效，内置声卡 `card 0` 直接透传零开销。
@@ -33,7 +34,7 @@
 
 ### 3. 四标签页 SDL2 界面与内置 48kHz 试听音源
 - **状态控制（Tab 1）**：实时显示 Type-C 设备连接状态、声卡索引与名称、系统 `0/20` 与硬件数值/dB 映射、守护进程 PID 与 RSS 内存；支持启停守护、切换开机自启（`/mnt/SDCARD/System/starts/usbaudio_boot.sh`）、开关全局 EQ、切换音量曲线、安装/卸载 ALSA EQ 插件及切换试听音源；顶栏接入外部 DAC 时高亮显示 `DAC` 徽章。
-- **DAC 详情（Tab 2）**：实时解析 `/proc/asound/card<N>/` 展示设备型号、USB VID:PID、硬件混音器 dB 量程、实时 `hw_params` 工作链路、支持采样率汇总，以及按 `Playback Altset` 逐组列出的全部格式/位深、声道数、采样率与无损 PCM 比特率（kbps）。
+- **DAC 详情（Tab 2）**：实时解析 `/proc/asound/card<N>/` 展示设备型号、USB VID:PID、硬件混音器 dB 量程、实时 `hw_params` 工作链路、支持采样率汇总、USB HID 实体按键捕获状态与最近按键，以及按 `Playback Altset` 逐组列出的全部格式/位深、声道数、采样率与无损 PCM 比特率（kbps）。
 - **多段 EQ（Tab 3）**：实时绘制 `20 Hz ~ 20 kHz` 对数频响曲线与 10 段竖向滑块（默认频点 `31 / 62 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k Hz`），支持 **GEQ 图示模式** 与 **PEQ 参数模式**（增益 `-12.0 ~ +12.0 dB`、频率 `20 ~ 20000 Hz`、Q 值 `0.3 ~ 10.0`、滤波器类型 `PK` 峰值 / `LS` 低架 / `HS` 高架、Preamp `-15.0 ~ +6.0 dB` 或自动防削波）。
 - **预设与日志（Tab 4）**：提供 **7 套深度调优内置预设**（平直原声 Flat、哈曼目标 Harman IEM、低频增强 Bass Boost、人声清晰 Vocal / ASMR、复古暖声 Retro Warm、通透解析 Bright Detail、深夜轻听 Late Night）与 **4 个自定义槽位**（`自定义 1 ~ 4`），底部实时滚动查看 `/tmp/usbaudio_daemon.log` 守护运行日志。
 - **内置 48kHz 实时试听音源**：支持在「关闭 / 谐波和弦 / 粉红噪声」间切换（48kHz S16 立体声），无需退出应用即可直接听出音量曲线与 EQ 调整效果。
