@@ -193,11 +193,12 @@ static inline double tpdf_lsb(uint32_t *rng) {
     return r1 - r2;
 }
 
-/* Smooth soft-knee limiter above |x| = 0.96 to prevent harsh digital clipping */
+/* Smooth soft-knee limiter above |x| = 0.995 (-0.043 dBFS) to prevent harsh digital clipping
+ * while leaving clean mastered peaks below -0.043 dBFS completely untouched. */
 static inline double soft_limit(double x) {
-    if (x <= 0.96 && x >= -0.96) return x;
+    if (x <= 0.995 && x >= -0.995) return x;
     double ax = fabs(x);
-    double y = 0.96 + 0.04 * tanh((ax - 0.96) / 0.04);
+    double y = 0.995 + 0.005 * tanh((ax - 0.995) / 0.005);
     return (x < 0.0) ? -y : y;
 }
 
@@ -238,12 +239,15 @@ static inline double read_sample(snd_pcm_format_t fmt, const uint8_t *p) {
     }
 }
 
-static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x, uint32_t *rng) {
-    x = soft_limit(x);
+static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x,
+                                uint32_t *rng, int apply_dsp_limit) {
+    if (apply_dsp_limit) {
+        x = soft_limit(x);
+    }
 
     switch (fmt) {
     case SND_PCM_FORMAT_S16_LE: {
-        long v = lrint(x * 32767.0 + tpdf_lsb(rng));
+        long v = lrint(x * 32768.0 + (apply_dsp_limit ? tpdf_lsb(rng) : 0.0));
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;
         int16_t s = (int16_t)v;
@@ -251,7 +255,7 @@ static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x, uint
         break;
     }
     case SND_PCM_FORMAT_S24_3LE: {
-        long v = lrint(x * 8388607.0);
+        long v = lrint(x * 8388608.0);
         if (v > 8388607) v = 8388607;
         if (v < -8388608) v = -8388608;
         p[0] = (uint8_t)(v & 0xff);
@@ -260,7 +264,7 @@ static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x, uint
         break;
     }
     case SND_PCM_FORMAT_S24_LE: {
-        long v = lrint(x * 8388607.0);
+        long v = lrint(x * 8388608.0);
         if (v > 8388607) v = 8388607;
         if (v < -8388608) v = -8388608;
         int32_t s = (int32_t)(v & 0x00ffffff);
@@ -268,9 +272,9 @@ static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x, uint
         break;
     }
     case SND_PCM_FORMAT_S32_LE: {
-        double scaled = x * 2147483647.0;
-        if (scaled > 2147483647.0) scaled = 2147483647.0;
-        if (scaled < -2147483648.0) scaled = -2147483648.0;
+        double scaled = x * 2147483648.0;
+        if (scaled >= 2147483647.0) scaled = 2147483647.0;
+        if (scaled <= -2147483648.0) scaled = -2147483648.0;
         int32_t s = (int32_t)llrint(scaled);
         memcpy(p, &s, 4);
         break;
@@ -416,8 +420,8 @@ static void transfer_stereo_interleaved(UsbEqPriv *priv,
             for (size_t i = 0; i < chunk; i++) {
                 double xl = soft_limit(buf_l[i]);
                 double xr = soft_limit(buf_r[i]);
-                long vl = lrint(xl * 32767.0 + tpdf_lsb(&rng));
-                long vr = lrint(xr * 32767.0 + tpdf_lsb(&rng));
+                long vl = lrint(xl * 32768.0 + tpdf_lsb(&rng));
+                long vr = lrint(xr * 32768.0 + tpdf_lsb(&rng));
                 if (vl > 32767) vl = 32767; else if (vl < -32768) vl = -32768;
                 if (vr > 32767) vr = 32767; else if (vr < -32768) vr = -32768;
                 d16[i * 2]     = (int16_t)vl;
@@ -427,10 +431,10 @@ static void transfer_stereo_interleaved(UsbEqPriv *priv,
         } else if (fmt == SND_PCM_FORMAT_S32_LE) {
             int32_t *d32 = (int32_t *)dp;
             for (size_t i = 0; i < chunk; i++) {
-                double xl = soft_limit(buf_l[i]) * 2147483647.0;
-                double xr = soft_limit(buf_r[i]) * 2147483647.0;
-                if (xl > 2147483647.0) xl = 2147483647.0; else if (xl < -2147483648.0) xl = -2147483648.0;
-                if (xr > 2147483647.0) xr = 2147483647.0; else if (xr < -2147483648.0) xr = -2147483648.0;
+                double xl = soft_limit(buf_l[i]) * 2147483648.0;
+                double xr = soft_limit(buf_r[i]) * 2147483648.0;
+                if (xl >= 2147483647.0) xl = 2147483647.0; else if (xl <= -2147483648.0) xl = -2147483648.0;
+                if (xr >= 2147483647.0) xr = 2147483647.0; else if (xr <= -2147483648.0) xr = -2147483648.0;
                 d32[i * 2]     = (int32_t)llrint(xl);
                 d32[i * 2 + 1] = (int32_t)llrint(xr);
             }
@@ -466,9 +470,11 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
     const snd_pcm_format_t sfmt = ext->format;
     const snd_pcm_format_t dfmt = ext->slave_format;
 
+    const int dsp_active = (priv->eq_enabled || priv->sw_vol_active ||
+                            priv->ramp_left > 0 || fabs(priv->cur_gain - 1.0) > 1e-5) ? 1 : 0;
+
     /* Zero-cost bypass only when EQ off, no sw_vol, same format, and gain ramp settled at 1.0 */
-    if (!priv->eq_enabled && !priv->sw_vol_active && sfmt == dfmt &&
-        priv->ramp_left == 0 && fabs(priv->cur_gain - 1.0) <= 1e-5) {
+    if (!dsp_active && sfmt == dfmt) {
         snd_pcm_areas_copy(dst_areas, dst_offset, src_areas, src_offset,
                            ext->channels, size, sfmt);
         return (snd_pcm_sframes_t)size;
@@ -526,7 +532,7 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
                 bs->z2[ch] = c->b2 * x - c->a2 * y;
                 x = y;
             }
-            write_sample(dfmt, dp, x, &priv->dither_rng);
+            write_sample(dfmt, dp, x, &priv->dither_rng, dsp_active);
             sp += sstep;
             dp += dstep;
         }
@@ -559,7 +565,7 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
                 const size_t sstep = src_areas[ch].step / 8;
                 const size_t dstep = dst_areas[ch].step / 8;
                 for (snd_pcm_uframes_t f = 0; f < size; f++) {
-                    write_sample(dfmt, dp, read_sample(sfmt, sp), &priv->dither_rng);
+                    write_sample(dfmt, dp, read_sample(sfmt, sp), &priv->dither_rng, 0);
                     sp += sstep;
                     dp += dstep;
                 }
@@ -660,11 +666,13 @@ SND_PCM_PLUGIN_DEFINE_FUNC(usbeq) {
         return err;
     }
 
+    /* Highest bit-depth first so ALSA extplug prefers S32_LE/S24_3LE over S16_LE
+     * whenever client sends FLOAT_LE (prevents silent 16-bit Altset downgrade). */
     static const unsigned int fmts[] = {
-        SND_PCM_FORMAT_S16_LE,
+        SND_PCM_FORMAT_S32_LE,
         SND_PCM_FORMAT_S24_3LE,
         SND_PCM_FORMAT_S24_LE,
-        SND_PCM_FORMAT_S32_LE,
+        SND_PCM_FORMAT_S16_LE,
         SND_PCM_FORMAT_FLOAT_LE
     };
     snd_pcm_extplug_set_param_list(&priv->ext, SND_PCM_EXTPLUG_HW_FORMAT,

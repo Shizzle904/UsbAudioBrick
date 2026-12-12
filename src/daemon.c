@@ -588,7 +588,9 @@ static void parse_usb_supported_rates(int card_idx, int *rates, int *out_count, 
         if (strstr(p, "continuous")) {
             long lo = 0, hi = 0;
             if (sscanf(p, " %ld - %ld", &lo, &hi) == 2 && hi >= lo) {
-                static const int std_rates[] = { 44100, 48000, 88200, 96000, 176400, 192000 };
+                static const int std_rates[] = {
+                    44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000
+                };
                 for (size_t i = 0; i < sizeof(std_rates) / sizeof(std_rates[0]); i++) {
                     if (std_rates[i] >= lo && std_rates[i] <= hi) {
                         add_unique_rate(rates, out_count, max_rates, std_rates[i]);
