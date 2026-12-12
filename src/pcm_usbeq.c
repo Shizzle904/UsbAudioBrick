@@ -470,6 +470,15 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
     const snd_pcm_format_t sfmt = ext->format;
     const snd_pcm_format_t dfmt = ext->slave_format;
 
+    /* Never touch raw Native DSD bitstreams (bit-exact passthrough) */
+    if (sfmt == SND_PCM_FORMAT_DSD_U32_BE || sfmt == SND_PCM_FORMAT_DSD_U32_LE ||
+        sfmt == SND_PCM_FORMAT_DSD_U16_BE || sfmt == SND_PCM_FORMAT_DSD_U16_LE ||
+        sfmt == SND_PCM_FORMAT_DSD_U8) {
+        snd_pcm_areas_copy(dst_areas, dst_offset, src_areas, src_offset,
+                           ext->channels, size, sfmt);
+        return (snd_pcm_sframes_t)size;
+    }
+
     const int dsp_active = (priv->eq_enabled || priv->sw_vol_active ||
                             priv->ramp_left > 0 || fabs(priv->cur_gain - 1.0) > 1e-5) ? 1 : 0;
 
@@ -666,21 +675,29 @@ SND_PCM_PLUGIN_DEFINE_FUNC(usbeq) {
         return err;
     }
 
-    /* Highest bit-depth first so ALSA extplug prefers S32_LE/S24_3LE over S16_LE
-     * whenever client sends FLOAT_LE (prevents silent 16-bit Altset downgrade). */
+    /* Link client & slave formats so ALSA extplug NEVER downgrades S32_LE/S24_3LE
+     * streams to S16_LE (lowest ALSA format enum value) on multi-altset USB DACs.
+     * Include DSD formats for transparent bit-exact Native DSD passthrough. */
     static const unsigned int fmts[] = {
         SND_PCM_FORMAT_S32_LE,
         SND_PCM_FORMAT_S24_3LE,
         SND_PCM_FORMAT_S24_LE,
         SND_PCM_FORMAT_S16_LE,
-        SND_PCM_FORMAT_FLOAT_LE
+        SND_PCM_FORMAT_FLOAT_LE,
+        SND_PCM_FORMAT_DSD_U32_BE,
+        SND_PCM_FORMAT_DSD_U32_LE,
+        SND_PCM_FORMAT_DSD_U16_BE,
+        SND_PCM_FORMAT_DSD_U16_LE,
+        SND_PCM_FORMAT_DSD_U8
     };
     snd_pcm_extplug_set_param_list(&priv->ext, SND_PCM_EXTPLUG_HW_FORMAT,
                                    (unsigned int)(sizeof(fmts) / sizeof(fmts[0])), fmts);
     snd_pcm_extplug_set_slave_param_list(&priv->ext, SND_PCM_EXTPLUG_HW_FORMAT,
                                          (unsigned int)(sizeof(fmts) / sizeof(fmts[0])), fmts);
+    snd_pcm_extplug_set_param_link(&priv->ext, SND_PCM_EXTPLUG_HW_FORMAT, 1);
     snd_pcm_extplug_set_param_minmax(&priv->ext, SND_PCM_EXTPLUG_HW_CHANNELS, 1, USBEQ_MAX_CH);
     snd_pcm_extplug_set_slave_param_minmax(&priv->ext, SND_PCM_EXTPLUG_HW_CHANNELS, 1, USBEQ_MAX_CH);
+    snd_pcm_extplug_set_param_link(&priv->ext, SND_PCM_EXTPLUG_HW_CHANNELS, 1);
 
     try_map_shm(priv);
     *pcmp = priv->ext.pcm;
