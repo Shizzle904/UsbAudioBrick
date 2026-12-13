@@ -3,6 +3,15 @@
 All notable changes to **UsbAudioBrick** are documented in this file.  
 This project adheres to [Semantic Versioning (SemVer)](https://semver.org/).
 
+## [2.0.1] - 2026-12-13
+
+### Fixed
+- **全局消除 TrimUI Brick 开启 Wi-Fi 时 USB DAC 的间歇性轻微卡顿**：
+  - 实机定位原厂内核默认 `console=ttyS0,115200 loglevel=8` 会在 `xradio` Wi-Fi 驱动输出 `<3>` 警告日志时触发 30～46 ms 的串口轮询关中断忙等，导致 USB EHCI/OHCI 等时音频队列偶发抽空（且不触发 ALSA XRUN）。
+  - 在 `pkg/scripts/daemon.sh` 的 `do_start()` 入口新增 `silence_serial_printk()`，开机自启（`boot`）与守护进程启动（`start` / `restart`）时自动将 `/proc/sys/kernel/printk` 静默至 `1 4 1 7`（仅屏蔽未接线的 `ttyS0` 串口输出，完整保留 `dmesg` 日志与 `KERN_EMERG` 崩溃输出），全局保护所有使用 USB DAC 的系统应用与播放器。
+
+---
+
 ## [2.0.0] - 2026-12-13
 
 ### Major Architecture Upgrade

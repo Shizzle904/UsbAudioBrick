@@ -55,7 +55,7 @@
 
 ## 📦 Trimui Brick Stock OS 安装指南
 
-1. 下载 Release 压缩包 `UsbAudioBrick_v2.0.0.zip` 并解压，将 `UsbAudio` 目录完整复制到 TF 卡 `/mnt/SDCARD/Apps/UsbAudio/`。
+1. 下载 Release 压缩包 `UsbAudioBrick_v2.0.1.zip` 并解压，将 `UsbAudio` 目录完整复制到 TF 卡 `/mnt/SDCARD/Apps/UsbAudio/`。
 2. 在原厂系统「应用」列表打开 **Type-C 音频与EQ (USB Audio EQ)**，首次启动自动挂载 ALSA EQ 插件并拉起 `usbaudio_daemon`。
 3. 如需每次开机自动生效，在「状态控制」页开启 **开机自动启动与挂载 EQ**（生成 `/mnt/SDCARD/System/starts/usbaudio_boot.sh`）。
 

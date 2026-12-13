@@ -169,7 +169,18 @@ uninstall_eq() {
     return 0
 }
 
+silence_serial_printk() {
+    # Stock TrimUI Brick kernel boots with console=ttyS0,115200 loglevel=8.
+    # Wi-Fi (xradio) <3> AP_WRN bursts busy-wait UART with IRQs disabled for 30-46 ms,
+    # starving USB EHCI/OHCI isochronous URBs and causing brief USB DAC audio stutters.
+    # Level 1 silences unused ttyS0 console output while keeping dmesg intact.
+    if [ -w /proc/sys/kernel/printk ]; then
+        echo "1 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
+    fi
+}
+
 do_start() {
+    silence_serial_printk
     p=$(find_pid)
     if [ -n "$p" ]; then
         return 0
