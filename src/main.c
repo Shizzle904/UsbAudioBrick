@@ -60,7 +60,7 @@ static AudioSnapshot g_snap;
 static UsbDacDetail  g_dac_detail;
 static int           g_dac_scroll = 0;
 
-#define CTRL_ITEMS 7
+#define CTRL_ITEMS 9
 static int g_ctrl_sel = 0;
 static int g_ctrl_scroll = 0;
 
@@ -103,7 +103,7 @@ static char        g_confirm_sub[256];
 static int         g_confirm_sel = 0;
 
 /* Quick Menu */
-#define MENU_ITEMS 4
+#define MENU_ITEMS 5
 static int g_menu_open = 0;
 static int g_menu_sel = 0;
 
@@ -116,10 +116,34 @@ static void flush_eq_if_dirty(int force) {
     }
 }
 
+static void sync_preview_device(void) {
+    int tgt = audio_ctrl_get_eq_target();
+    if (tgt == EQ_TARGET_USB && g_snap.connected && g_snap.card_index >= 0) {
+        char dev[32];
+        snprintf(dev, sizeof(dev), "plughw:%d,0", g_snap.card_index);
+        preview_audio_set_device(dev);
+    } else {
+        preview_audio_set_device("");
+    }
+}
+
+static void toggle_eq_target(void) {
+    flush_eq_if_dirty(1);
+    int next = (audio_ctrl_get_eq_target() == EQ_TARGET_USB) ? EQ_TARGET_BUILTIN : EQ_TARGET_USB;
+    audio_ctrl_set_eq_target(next);
+    sync_preview_device();
+    char msg[96];
+    snprintf(msg, sizeof(msg), "EQ 编辑对象已切换为: %s (独立配置)", audio_ctrl_eq_target_label(next));
+    show_toast(msg);
+}
+
 static void mark_eq_dirty(void) {
-    UsbAudioSettings *cfg = audio_ctrl_settings();
-    if (strncmp(cfg->active_preset_id, "custom", 6) != 0) {
-        snprintf(cfg->active_preset_id, sizeof(cfg->active_preset_id), "modified");
+    int tgt = audio_ctrl_get_eq_target();
+    EqProfile prof;
+    audio_ctrl_get_target_profile(tgt, &prof);
+    if (strncmp(prof.active_preset_id, "custom", 6) != 0) {
+        snprintf(prof.active_preset_id, sizeof(prof.active_preset_id), "modified");
+        audio_ctrl_set_target_profile(tgt, &prof);
     }
     audio_ctrl_push_eq_live();
     g_eq_dirty = 1;
@@ -260,37 +284,49 @@ static void run_ctrl_item(int idx) {
         break;
     }
     case 2:
-        cfg->eq_enabled = !cfg->eq_enabled;
-        audio_ctrl_save_settings();
-        show_toast(cfg->eq_enabled ? "全局 EQ 已开启" : "全局 EQ 已直通关闭");
+        toggle_eq_target();
         break;
     case 3:
+        cfg->eq_enabled = !cfg->eq_enabled;
+        audio_ctrl_save_settings();
+        show_toast(cfg->eq_enabled ? "USB DAC 全局 EQ 已开启" : "USB DAC 全局 EQ 已直通关闭");
+        break;
+    case 4:
+        cfg->builtin_eq.eq_enabled = !cfg->builtin_eq.eq_enabled;
+        audio_ctrl_save_settings();
+        show_toast(cfg->builtin_eq.eq_enabled ? "内置声卡全局 EQ 已开启 (3.5mm/扬声器/游戏)"
+                                              : "内置声卡全局 EQ 已直通关闭");
+        break;
+    case 5:
         cfg->vol_curve = (cfg->vol_curve + 1) % VOL_CURVE_COUNT;
         audio_ctrl_save_settings();
         show_toast(vol_curve_label(cfg->vol_curve));
         break;
-    case 4:
-        if (g_snap.eq_plugin_installed && g_snap.asound_hooked) {
+    case 6:
+        if (g_snap.eq_plugin_installed && g_snap.asound_hooked && g_snap.builtin_dmix_eq_hooked) {
             open_confirm(CONF_UNINSTALL_EQ, "卸载全局 EQ 插件?",
                          "将恢复原始 /etc/asound.conf 并移除 ALSA EQ 插件，之后仅保留音量同步功能。");
         } else {
             if (audio_ctrl_install_eq() == 0) {
                 audio_ctrl_poll(&g_snap);
-                show_toast("ALSA 全局 EQ 插件安装成功（对新开播放流生效）");
+                show_toast("ALSA 全局 EQ 插件安装成功（USB + 内置直通/混音均已挂载）");
             } else {
                 show_toast("安装 ALSA EQ 插件失败");
             }
         }
         break;
-    case 5: {
+    case 7: {
+        sync_preview_device();
         int next_mode = (preview_audio_get_mode() + 1) % PREVIEW_COUNT;
         preview_audio_set_mode(next_mode);
-        char msg[64];
-        snprintf(msg, sizeof(msg), "试听音源: %s", preview_audio_mode_label(next_mode));
+        char msg[80];
+        snprintf(msg, sizeof(msg), "试听音源 (%s): %s",
+                 audio_ctrl_eq_target_label(audio_ctrl_get_eq_target()),
+                 preview_audio_mode_label(next_mode));
         show_toast(msg);
         break;
     }
-    case 6:
+    case 8:
         flush_eq_if_dirty(1);
         g_want_quit = 1;
         break;
@@ -298,9 +334,11 @@ static void run_ctrl_item(int idx) {
 }
 
 static void adjust_eq_param(int delta) {
-    UsbAudioSettings *cfg = audio_ctrl_settings();
-    UsbEqBand *b = &cfg->bands[g_eq_band];
-    int param = (cfg->eq_mode == EQ_MODE_GEQ && g_eq_param != EQ_PARAM_PREAMP)
+    int tgt = audio_ctrl_get_eq_target();
+    EqProfile prof;
+    audio_ctrl_get_target_profile(tgt, &prof);
+    UsbEqBand *b = &prof.bands[g_eq_band];
+    int param = (prof.eq_mode == EQ_MODE_GEQ && g_eq_param != EQ_PARAM_PREAMP)
                 ? EQ_PARAM_GAIN : g_eq_param;
 
     switch (param) {
@@ -331,18 +369,19 @@ static void adjust_eq_param(int delta) {
         break;
     }
     case EQ_PARAM_PREAMP: {
-        if (cfg->auto_preamp && delta != 0) {
-            cfg->auto_preamp = 0;
+        if (prof.auto_preamp && delta != 0) {
+            prof.auto_preamp = 0;
             show_toast("已切换为手动 Preamp");
         } else {
-            float p = cfg->preamp_db + (float)delta * 0.5f;
+            float p = prof.preamp_db + (float)delta * 0.5f;
             if (p > 6.0f) p = 6.0f;
             if (p < -15.0f) p = -15.0f;
-            cfg->preamp_db = roundf(p * 2.0f) / 2.0f;
+            prof.preamp_db = roundf(p * 2.0f) / 2.0f;
         }
         break;
     }
     }
+    audio_ctrl_set_target_profile(tgt, &prof);
     mark_eq_dirty();
 }
 
@@ -462,13 +501,15 @@ static void handle_press(int bt) {
         } else if (bt == BT_A) {
             g_menu_open = 0;
             if (g_menu_sel == 0) {
+                toggle_eq_target();
+            } else if (g_menu_sel == 1) {
                 audio_ctrl_poll(&g_snap);
                 if (g_tab == TAB_PRESETS) refresh_logs(1);
                 show_toast("状态已刷新");
-            } else if (g_menu_sel == 1) {
+            } else if (g_menu_sel == 2) {
                 flush_eq_if_dirty(1);
                 g_want_quit = 1;
-            } else if (g_menu_sel == 2) {
+            } else if (g_menu_sel == 3) {
                 open_confirm(CONF_STOP_AND_QUIT, "停止后台并退出?",
                              "将停止音量同步守护进程并退出 UI；若需插耳机继续自动同步，请选「返回桌面」。");
             }
@@ -511,36 +552,48 @@ static void handle_press(int bt) {
             }
         }
     } else if (g_tab == TAB_EQ) {
-        UsbAudioSettings *cfg = audio_ctrl_settings();
+        int tgt = audio_ctrl_get_eq_target();
+        EqProfile prof;
+        audio_ctrl_get_target_profile(tgt, &prof);
         if (bt == BT_A) {
-            cfg->eq_enabled = !cfg->eq_enabled;
+            prof.eq_enabled = !prof.eq_enabled;
+            audio_ctrl_set_target_profile(tgt, &prof);
             audio_ctrl_save_settings();
-            show_toast(cfg->eq_enabled ? "EQ 已开启" : "EQ 已直通关闭 (Bypass)");
+            char msg[96];
+            snprintf(msg, sizeof(msg), "%s EQ %s",
+                     audio_ctrl_eq_target_label(tgt),
+                     prof.eq_enabled ? "已开启" : "已直通关闭 (Bypass)");
+            show_toast(msg);
         } else if (bt == BT_X) {
-            cfg->eq_mode = (cfg->eq_mode == EQ_MODE_GEQ) ? EQ_MODE_PEQ : EQ_MODE_GEQ;
-            if (cfg->eq_mode == EQ_MODE_GEQ) {
+            prof.eq_mode = (prof.eq_mode == EQ_MODE_GEQ) ? EQ_MODE_PEQ : EQ_MODE_GEQ;
+            if (prof.eq_mode == EQ_MODE_GEQ) {
                 if (g_eq_param != EQ_PARAM_GAIN && g_eq_param != EQ_PARAM_PREAMP) {
                     g_eq_param = EQ_PARAM_GAIN;
                 }
             }
+            audio_ctrl_set_target_profile(tgt, &prof);
             audio_ctrl_save_settings();
-            show_toast(cfg->eq_mode == EQ_MODE_PEQ ? "切换至 PEQ 参数模式 (可用 L2/R2 切参数)" : "切换至 GEQ 图示模式");
+            show_toast(prof.eq_mode == EQ_MODE_PEQ ? "切换至 PEQ 参数模式 (可用 L2/R2 切参数)" : "切换至 GEQ 图示模式");
         } else if (bt == BT_Y) {
+            sync_preview_device();
             int next_mode = (preview_audio_get_mode() + 1) % PREVIEW_COUNT;
             preview_audio_set_mode(next_mode);
-            char msg[64];
-            snprintf(msg, sizeof(msg), "试听音源: %s", preview_audio_mode_label(next_mode));
+            char msg[80];
+            snprintf(msg, sizeof(msg), "试听音源 (%s): %s",
+                     audio_ctrl_eq_target_label(tgt),
+                     preview_audio_mode_label(next_mode));
             show_toast(msg);
         } else if (bt == BT_L2 || bt == BT_R2) {
             int d = (bt == BT_R2) ? 1 : -1;
-            if (cfg->eq_mode == EQ_MODE_GEQ) {
+            if (prof.eq_mode == EQ_MODE_GEQ) {
                 g_eq_param = (g_eq_param == EQ_PARAM_GAIN) ? EQ_PARAM_PREAMP : EQ_PARAM_GAIN;
             } else {
                 g_eq_param = (g_eq_param + d + EQ_PARAM_COUNT) % EQ_PARAM_COUNT;
             }
         } else if (bt == BT_START) {
-            if (g_eq_param == EQ_PARAM_PREAMP && !cfg->auto_preamp) {
-                cfg->auto_preamp = 1;
+            if (g_eq_param == EQ_PARAM_PREAMP && !prof.auto_preamp) {
+                prof.auto_preamp = 1;
+                audio_ctrl_set_target_profile(tgt, &prof);
                 audio_ctrl_save_settings();
                 show_toast("已开启自动防削波 Preamp");
             } else {
@@ -553,10 +606,14 @@ static void handle_press(int bt) {
         EqPreset *presets = audio_ctrl_presets(&pcount);
         if (bt == BT_A) {
             if (audio_ctrl_apply_preset(g_preset_sel) == 0) {
-                char msg[96];
-                snprintf(msg, sizeof(msg), "已应用预设: %s", presets[g_preset_sel].name);
+                char msg[112];
+                snprintf(msg, sizeof(msg), "已应用预设至 %s: %s",
+                         audio_ctrl_eq_target_label(audio_ctrl_get_eq_target()),
+                         presets[g_preset_sel].name);
                 show_toast(msg);
             }
+        } else if (bt == BT_R2) {
+            toggle_eq_target();
         } else if (bt == BT_START) {
             if (g_preset_sel >= USBEQ_BUILTIN_PRESETS) {
                 int slot = g_preset_sel - USBEQ_BUILTIN_PRESETS;
@@ -620,13 +677,17 @@ static void draw_header(const PlatformStatus *st) {
         tx += w + 24;
     }
 
+    int tgt = audio_ctrl_get_eq_target();
+    EqProfile cur_prof;
+    audio_ctrl_get_target_profile(tgt, &cur_prof);
     char right[160];
-    snprintf(right, sizeof(right), "EQ %s  ·  %d%%%s  %s",
-             audio_ctrl_settings()->eq_enabled ? "开" : "关",
+    snprintf(right, sizeof(right), "%s EQ %s  ·  %d%%%s  %s",
+             tgt == EQ_TARGET_BUILTIN ? "内置" : "USB",
+             cur_prof.eq_enabled ? "开" : "关",
              st->bat_pct >= 0 ? st->bat_pct : 0,
              st->charging ? "+" : "",
              st->clock_str);
-    int rw = ui_draw_text(F_XS, right, WIN_W - 24, 19, 360, ALIGN_RIGHT, COL_GRAY);
+    int rw = ui_draw_text(F_XS, right, WIN_W - 24, 19, 380, ALIGN_RIGHT, COL_GRAY);
     if (g_snap.connected) {
         int dw = ui_text_width(F_XS, "DAC") + 16;
         if (dw < 46) dw = 46;
@@ -634,6 +695,13 @@ static void draw_header(const PlatformStatus *st) {
         ui_fill_round(dx, 18, dw, 28, 6, COL_BADGE);
         ui_rect_outline(dx, 18, dw, 28, 1, COL_ACCENT);
         ui_draw_text(F_XS, "DAC", dx + dw / 2, 19, dw - 4, ALIGN_CENTER, COL_ACCENT);
+    } else if (g_snap.hp_plugged) {
+        int dw = ui_text_width(F_XS, "3.5mm") + 16;
+        if (dw < 62) dw = 62;
+        int dx = WIN_W - 24 - rw - 14 - dw;
+        ui_fill_round(dx, 18, dw, 28, 6, COL_BLUE_BG);
+        ui_rect_outline(dx, 18, dw, 28, 1, COL_BLUE);
+        ui_draw_text(F_XS, "3.5mm", dx + dw / 2, 19, dw - 4, ALIGN_CENTER, COL_BLUE);
     }
 }
 
@@ -647,12 +715,61 @@ static void fmt_rate_khz(int rate, char *buf, size_t sz) {
 
 static void draw_dac_tab(void) {
     if (!g_snap.connected || !g_dac_detail.valid) {
-        ui_fill_round(24, 96, WIN_W - 48, 150, 14, COL_PANEL);
-        ui_rect_outline(24, 96, WIN_W - 48, 150, 1, (SDL_Color){ 48, 56, 76, 255 });
-        ui_draw_text(F_M, "未检测到外部 USB DAC 设备", WIN_W / 2, 138, WIN_W - 96, ALIGN_CENTER, COL_WHITE);
-        ui_draw_text(F_XS, "插入 Type-C 小尾巴或 USB 声卡后按 A 刷新查看全部格式、位深、采样率与比特率",
-                     WIN_W / 2, 186, WIN_W - 96, ALIGN_CENTER, COL_GRAY);
-        draw_footer("L1/R1 切换分页   A/X 刷新   B 退出 (保持后台运行)");
+        /* Show built-in audiocodec hardware capabilities & live hw_params */
+        int bi_card = g_snap.builtin_card_index >= 0 ? g_snap.builtin_card_index : 0;
+        char hw_fmt[32] = "", path[96];
+        int hw_active = 0, hw_rate = 0, hw_ch = 0;
+        snprintf(path, sizeof(path), "/proc/asound/card%d/pcm0p/sub0/hw_params", bi_card);
+        FILE *fp = fopen(path, "r");
+        if (fp) {
+            char line[128];
+            while (fgets(line, sizeof(line), fp)) {
+                size_t l = strlen(line);
+                while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+                if (strcmp(line, "closed") == 0) { hw_active = 0; break; }
+                if (strncmp(line, "format:", 7) == 0) {
+                    const char *p = line + 7;
+                    while (*p == ' ' || *p == '\t') p++;
+                    snprintf(hw_fmt, sizeof(hw_fmt), "%s", p);
+                    hw_active = 1;
+                } else if (strncmp(line, "channels:", 9) == 0) hw_ch = atoi(line + 9);
+                else if (strncmp(line, "rate:", 5) == 0) hw_rate = atoi(line + 5);
+            }
+            fclose(fp);
+        }
+
+        ui_fill_round(24, 76, WIN_W - 48, 176, 14, COL_PANEL);
+        ui_rect_outline(24, 76, WIN_W - 48, 176, 1, COL_BLUE);
+        char b1[128], b2[180], b3[180];
+        snprintf(b1, sizeof(b1), "内置声卡: Allwinner A133P audiocodec (sun50iw10codec · card %d)", bi_card);
+        snprintf(b2, sizeof(b2), "输出端口: %s   ·   硬件格式: S16_LE / S24_LE (无 DSD)",
+                 g_snap.hp_plugged ? "3.5mm 耳机已接入" : "机身内置扬声器");
+        if (hw_active) {
+            char sr[24];
+            fmt_rate_khz(hw_rate, sr, sizeof(sr));
+            snprintf(b3, sizeof(b3), "当前实时硬件链路 (hw_params): %s · %s · %d 声道",
+                     hw_fmt[0] ? hw_fmt : "--", sr, hw_ch);
+        } else {
+            snprintf(b3, sizeof(b3), "当前实时硬件链路 (hw_params): 空闲 (前台播放器可独占直通 S24_LE)");
+        }
+        ui_draw_text(F_S,  b1, 44, 90,  WIN_W - 88, ALIGN_LEFT, COL_WHITE);
+        ui_draw_text(F_XS, b2, 44, 128, WIN_W - 88, ALIGN_LEFT, COL_ACCENT);
+        ui_draw_text(F_XS, b3, 44, 158, WIN_W - 88, ALIGN_LEFT, hw_active ? COL_BLUE : COL_GRAY);
+        ui_draw_text(F_XS, "双独立 PLL 时钟: 44.1 kHz (22.5792M 0ppm) · 48 / 96 / 192 kHz (24.576M 0ppm)",
+                     44, 188, WIN_W - 88, ALIGN_LEFT, COL_GRAY);
+        ui_draw_text(F_XS, g_snap.builtin_dmix_eq_hooked
+                           ? "全局 EQ 挂载: 独占直通 (plughw) + 全系统混音 (pcm.!Playback) 双链路就绪"
+                           : "全局 EQ 挂载: 尚未挂载 pcm.!Playback (请在状态控制页重装 ALSA EQ 插件)",
+                     44, 216, WIN_W - 88, ALIGN_LEFT,
+                     g_snap.builtin_dmix_eq_hooked ? COL_ACCENT : COL_WARN);
+
+        ui_fill_round(24, 272, WIN_W - 48, 124, 12, COL_CARD);
+        ui_draw_text(F_S, "内置声卡支持档位 (硬件实测)", 44, 286, WIN_W - 88, ALIGN_LEFT, COL_WHITE);
+        ui_draw_text(F_XS, "S24_LE (24-bit 独占直通): 44.1 kHz, 48 kHz, 96 kHz, 192 kHz (最高 9216 kbps)",
+                     44, 322, WIN_W - 88, ALIGN_LEFT, COL_BLUE);
+        ui_draw_text(F_XS, "S16_LE (16-bit / 全局混音): 44.1 kHz, 48 kHz, 96 kHz, 192 kHz · 插入 Type-C DAC 自动切换展示外部硬件详情",
+                     44, 352, WIN_W - 88, ALIGN_LEFT, COL_GRAY);
+        draw_footer("L1/R1 切换分页   A/X 刷新硬件状态   B 退出 (保持后台运行)");
         return;
     }
 
@@ -857,8 +974,10 @@ static void draw_ctrl_tab(void) {
     int bx = 42;
     if (g_snap.connected) {
         bx += draw_badge(bx, 90, "已连接 Type-C", COL_BADGE, COL_ACCENT) + 12;
+    } else if (g_snap.hp_plugged) {
+        bx += draw_badge(bx, 90, "内置 3.5mm 耳机", COL_BLUE_BG, COL_BLUE) + 12;
     } else {
-        bx += draw_badge(bx, 90, "等待耳机接入", (SDL_Color){ 42, 46, 58, 255 }, COL_GRAY) + 12;
+        bx += draw_badge(bx, 90, "内置扬声器", (SDL_Color){ 42, 46, 58, 255 }, COL_GRAY) + 12;
     }
 
     char dev_s[160];
@@ -866,9 +985,10 @@ static void draw_ctrl_tab(void) {
         snprintf(dev_s, sizeof(dev_s), "声卡 %d: %s", g_snap.card_index,
                  g_snap.card_name[0] ? g_snap.card_name : "USB Audio");
     } else {
-        snprintf(dev_s, sizeof(dev_s), "插入任意 Type-C 耳机或小尾巴 DAC 即可自动识别");
+        snprintf(dev_s, sizeof(dev_s), "内置 audiocodec (card %d · 24-bit 44.1~192k) · 插 Type-C 自动优先",
+                 g_snap.builtin_card_index >= 0 ? g_snap.builtin_card_index : 0);
     }
-    ui_draw_text(F_XS, dev_s, bx, 93, 470, ALIGN_LEFT, COL_GRAY);
+    ui_draw_text(F_XS, dev_s, bx, 93, 520, ALIGN_LEFT, COL_GRAY);
 
     char proc_s[96];
     if (g_snap.daemon_running) {
@@ -876,7 +996,7 @@ static void draw_ctrl_tab(void) {
     } else {
         snprintf(proc_s, sizeof(proc_s), "同步守护未启动");
     }
-    ui_draw_text(F_XS, proc_s, WIN_W - 42, 93, 280, ALIGN_RIGHT,
+    ui_draw_text(F_XS, proc_s, WIN_W - 42, 93, 240, ALIGN_RIGHT,
                  g_snap.daemon_running ? COL_GRAY : COL_ERR);
 
     char big_line[160];
@@ -888,52 +1008,64 @@ static void draw_ctrl_tab(void) {
                      g_snap.sys_vol, g_snap.hw_cur, g_snap.hw_max, g_snap.db_cur);
         }
     } else {
-        snprintf(big_line, sizeof(big_line), "系统音量 %d/20  ·  机身扬声器模式", g_snap.sys_vol);
+        snprintf(big_line, sizeof(big_line), "系统音量 %d/20  ·  %s",
+                 g_snap.sys_vol, g_snap.hp_plugged ? "内置 3.5mm 耳机模式" : "机身扬声器模式");
     }
     ui_draw_text(F_L, big_line, 42, 128, WIN_W - 84, ALIGN_LEFT,
                  g_snap.connected ? COL_ACCENT : COL_WHITE);
 
-    char line3[224];
+    char line3[240];
     snprintf(line3, sizeof(line3),
-             "Mixer: %s   ·   曲线: %s   ·   开机自启: %s",
-             g_snap.connected && g_snap.mixer_name[0] ? g_snap.mixer_name : "--",
-             vol_curve_label(cfg->vol_curve),
-             g_snap.boot_autostart ? "开" : "关");
+             "USB EQ: %s (%s)   ·   内置 EQ: %s (%s)",
+             cfg->eq_enabled ? "开" : "关",
+             audio_ctrl_preset_name_for_target(EQ_TARGET_USB),
+             cfg->builtin_eq.eq_enabled ? "开" : "关",
+             audio_ctrl_preset_name_for_target(EQ_TARGET_BUILTIN));
     ui_draw_text(F_XS, line3, 42, 180, WIN_W - 84, ALIGN_LEFT, COL_GRAY);
 
-    char line4[224];
+    char line4[240];
     snprintf(line4, sizeof(line4),
-             "全局 EQ: %s (%s)   ·   ALSA 插件: %s   ·   试听: %s",
-             cfg->eq_enabled ? "开启" : "直通",
-             audio_ctrl_active_preset_name(),
-             (g_snap.eq_plugin_installed && g_snap.asound_hooked) ? "已挂载" : "未挂载",
-             preview_audio_mode_label(preview_audio_get_mode()));
+             "编辑对象: %s   ·   ALSA 插件: %s   ·   曲线: %s   ·   开机自启: %s",
+             audio_ctrl_eq_target_label(audio_ctrl_get_eq_target()),
+             (g_snap.eq_plugin_installed && g_snap.asound_hooked && g_snap.builtin_dmix_eq_hooked)
+                 ? "全双链路已挂载" : ((g_snap.eq_plugin_installed && g_snap.asound_hooked) ? "仅USB(需重装)" : "未挂载"),
+             vol_curve_label(cfg->vol_curve),
+             g_snap.boot_autostart ? "开" : "关");
     ui_draw_text(F_XS, line4, 42, 210, WIN_W - 84, ALIGN_LEFT, COL_DIM);
 
     /* Action list */
+    int eq_tgt = audio_ctrl_get_eq_target();
+    char lbl2[96], sub2[144], sub5[128], sub7[128];
+    snprintf(lbl2, sizeof(lbl2), "当前 EQ 编辑对象: %s (按 A 切换)", audio_ctrl_eq_target_label(eq_tgt));
+    snprintf(sub2, sizeof(sub2), "USB DAC 与内置声卡的 EQ 开关、频段与预设完全独立保存，互不影响");
+    snprintf(sub5, sizeof(sub5), "当前: %s（支持 匹配扬声器 / 耳机全量程 dB / 线性）", vol_curve_label(cfg->vol_curve));
+    snprintf(sub7, sizeof(sub7), "当前: %s（路由至 %s，可即时试听当前编辑对象的 EQ 变化）",
+             preview_audio_mode_label(preview_audio_get_mode()),
+             audio_ctrl_eq_target_label(eq_tgt));
+
     const char *labels[CTRL_ITEMS] = {
         g_snap.daemon_running ? "停止后台音量同步守护" : "启动后台音量同步守护",
         g_snap.boot_autostart ? "开机自动启动与挂载 EQ: 开" : "开机自动启动与挂载 EQ: 关",
-        cfg->eq_enabled ? "全局 Type-C EQ: 开启" : "全局 Type-C EQ: 直通 (Bypass)",
-        "切换音量映射曲线",
-        (g_snap.eq_plugin_installed && g_snap.asound_hooked) ? "ALSA 全局 EQ 插件: 已安装 (按 A 管理)" : "安装 ALSA 全局 EQ 插件",
+        lbl2,
+        cfg->eq_enabled ? "USB DAC 全局 EQ: 开启" : "USB DAC 全局 EQ: 直通 (Bypass)",
+        cfg->builtin_eq.eq_enabled ? "内置声卡全局 EQ: 开启" : "内置声卡全局 EQ: 直通 (Bypass)",
+        "切换 USB 音量映射曲线",
+        (g_snap.eq_plugin_installed && g_snap.asound_hooked && g_snap.builtin_dmix_eq_hooked)
+            ? "ALSA 全局 EQ 插件: 已安装 (按 A 管理)" : "安装 / 更新 ALSA 全局 EQ 插件",
         "机内实时试听音源",
         "返回桌面（保持后台同步与 EQ 生效）"
     };
 
-    char sub3[128], sub5[128];
-    snprintf(sub3, sizeof(sub3), "当前: %s（支持 匹配扬声器 / 耳机全量程 dB / 线性）", vol_curve_label(cfg->vol_curve));
-    snprintf(sub5, sizeof(sub5), "当前: %s（播放 48kHz 测试音频，可即时听出音量与 EQ 变化）",
-             preview_audio_mode_label(preview_audio_get_mode()));
-
     const char *subs[CTRL_ITEMS] = {
-        g_snap.daemon_running ? "事件驱动监听实体音量键、快捷菜单与 Type-C 热插拔" : "立即启动并在后台同步 card 0 音量到任意 Type-C 耳机",
+        g_snap.daemon_running ? "事件驱动监听实体音量键、3.5mm 插拔与 Type-C 热插拔" : "立即启动后台服务（USB 音量同步 + 3.5mm 监测 + 双独立 EQ）",
         "写入 /mnt/SDCARD/System/starts/usbaudio_boot.sh",
-        "所有通过 ALSA hw:1+ 播放的应用 (MainUI / 模拟器 / Kikoeru / Vibe) 均生效",
-        sub3,
-        "挂载 /etc/asound.conf pcm.!hw -> libasound_module_pcm_usbeq.so (保留原备份)",
+        sub2,
+        "独立作用于 Type-C 小尾巴 / USB DAC (/tmp/usbeq_params.bin)",
+        "独立作用于内置 3.5mm/扬声器，覆盖 SonataBrick 独占直通与全系统游戏/模拟器",
         sub5,
-        "退出本界面回到 MainUI，后台守护与全局 EQ 持续生效"
+        "挂载 pcm.!hw / pcm.!plughw 与 pcm.!Playback -> libasound_module_pcm_usbeq.so (保留原备份)",
+        sub7,
+        "退出本界面回到 MainUI，后台守护与双设备独立 EQ 持续生效"
     };
 
     const int vis = 6;
@@ -1030,26 +1162,31 @@ static void draw_eq_graph(int gx, int gy, int gw, int gh, const UsbEqShm *shm) {
 }
 
 static void draw_eq_tab(void) {
-    const UsbAudioSettings *cfg = audio_ctrl_settings();
+    int tgt = audio_ctrl_get_eq_target();
+    EqProfile prof;
+    audio_ctrl_get_target_profile(tgt, &prof);
     UsbEqShm shm;
-    eq_settings_to_shm(cfg, &shm);
+    eq_profile_to_shm(&prof, &shm);
     float eff_preamp = eq_compute_effective_preamp_db(&shm);
 
     /* Top strip */
     ui_fill(0, 64, WIN_W, 44, COL_PANEL);
     int x = 24;
-    x += draw_badge(x, 73, cfg->eq_mode == EQ_MODE_PEQ ? "PEQ 参数" : "GEQ 图示", COL_BLUE_BG, COL_BLUE) + 10;
-    x += draw_badge(x, 73, cfg->eq_enabled ? "EQ 开启" : "BYPASS 直通",
-                    cfg->eq_enabled ? COL_BADGE : COL_WARN_BG,
-                    cfg->eq_enabled ? COL_ACCENT : COL_WARN) + 12;
+    x += draw_badge(x, 73, tgt == EQ_TARGET_BUILTIN ? "内置声卡" : "USB DAC",
+                    tgt == EQ_TARGET_BUILTIN ? COL_BADGE : COL_BLUE_BG,
+                    tgt == EQ_TARGET_BUILTIN ? COL_ACCENT : COL_BLUE) + 8;
+    x += draw_badge(x, 73, prof.eq_mode == EQ_MODE_PEQ ? "PEQ" : "GEQ", COL_BLUE_BG, COL_BLUE) + 8;
+    x += draw_badge(x, 73, prof.eq_enabled ? "开启" : "直通",
+                    prof.eq_enabled ? COL_BADGE : COL_WARN_BG,
+                    prof.eq_enabled ? COL_ACCENT : COL_WARN) + 10;
     char info[128];
-    snprintf(info, sizeof(info), "预设: %s   ·   Preamp: %+.1f dB (%s)",
-             audio_ctrl_active_preset_name(), eff_preamp, cfg->auto_preamp ? "自动防削波" : "手动");
-    ui_draw_text(F_XS, info, x, 75, 560, ALIGN_LEFT, COL_GRAY);
+    snprintf(info, sizeof(info), "预设: %s  ·  Preamp %+.1f dB (%s)",
+             audio_ctrl_active_preset_name(), eff_preamp, prof.auto_preamp ? "自动" : "手动");
+    ui_draw_text(F_XS, info, x, 75, 500, ALIGN_LEFT, COL_GRAY);
 
     char pview[48];
     snprintf(pview, sizeof(pview), "试听: %s", preview_audio_mode_label(preview_audio_get_mode()));
-    ui_draw_text(F_XS, pview, WIN_W - 24, 75, 220, ALIGN_RIGHT,
+    ui_draw_text(F_XS, pview, WIN_W - 24, 75, 190, ALIGN_RIGHT,
                  preview_audio_get_mode() ? COL_ACCENT : COL_DIM);
 
     /* Frequency response graph */
@@ -1061,7 +1198,7 @@ static void draw_eq_tab(void) {
     const int col_w = (bank_w - gap * (USBEQ_MAX_BANDS - 1)) / USBEQ_MAX_BANDS;
 
     for (int i = 0; i < USBEQ_MAX_BANDS; i++) {
-        const UsbEqBand *b = &cfg->bands[i];
+        const UsbEqBand *b = &prof.bands[i];
         int cx = bank_x + i * (col_w + gap);
         int sel = (i == g_eq_band);
 
@@ -1086,7 +1223,7 @@ static void draw_eq_tab(void) {
         if (cl > 12.0f) cl = 12.0f;
         if (cl < -12.0f) cl = -12.0f;
         int knob_y = tr_y + (int)((12.0f - cl) / 24.0f * tr_h);
-        SDL_Color fill_col = cfg->eq_enabled ? (b->gain_db >= 0.0f ? COL_ACCENT : COL_BLUE) : COL_DIM;
+        SDL_Color fill_col = prof.eq_enabled ? (b->gain_db >= 0.0f ? COL_ACCENT : COL_BLUE) : COL_DIM;
         if (knob_y < zero_y) {
             ui_fill_round(tr_x + 2, knob_y, tr_w - 4, zero_y - knob_y, 4, fill_col);
         } else if (knob_y > zero_y) {
@@ -1102,7 +1239,7 @@ static void draw_eq_tab(void) {
         ui_draw_text(F_XS, fl, cx + col_w / 2, bank_y + 236, col_w - 4, ALIGN_CENTER,
                      (sel && g_eq_param == EQ_PARAM_FREQ) ? COL_ACCENT : COL_WHITE);
 
-        if (cfg->eq_mode == EQ_MODE_PEQ) {
+        if (prof.eq_mode == EQ_MODE_PEQ) {
             snprintf(ql, sizeof(ql), "%s %.1f", eq_type_short_name(b->type), b->q);
             ui_draw_text(F_XS, ql, cx + col_w / 2, bank_y + 266, col_w - 4, ALIGN_CENTER,
                          (sel && (g_eq_param == EQ_PARAM_Q || g_eq_param == EQ_PARAM_TYPE)) ? COL_BLUE : COL_GRAY);
@@ -1113,7 +1250,7 @@ static void draw_eq_tab(void) {
 
     /* Parameter focus bar */
     ui_fill_round(24, 646, WIN_W - 48, 66, 10, COL_PANEL);
-    const UsbEqBand *sb = &cfg->bands[g_eq_band];
+    const UsbEqBand *sb = &prof.bands[g_eq_band];
     char pitems[EQ_PARAM_COUNT][40];
     snprintf(pitems[0], 40, "增益 %+.1fdB", sb->gain_db);
     snprintf(pitems[1], 40, "频率 %.0fHz", sb->freq_hz);
@@ -1122,9 +1259,9 @@ static void draw_eq_tab(void) {
     snprintf(pitems[4], 40, "Preamp %+.1f", eff_preamp);
 
     int px = 38;
-    int max_p = (cfg->eq_mode == EQ_MODE_PEQ) ? EQ_PARAM_COUNT : 2;
+    int max_p = (prof.eq_mode == EQ_MODE_PEQ) ? EQ_PARAM_COUNT : 2;
     int p_indices[5] = { 0, 1, 2, 3, 4 };
-    if (cfg->eq_mode == EQ_MODE_GEQ) {
+    if (prof.eq_mode == EQ_MODE_GEQ) {
         p_indices[0] = EQ_PARAM_GAIN;
         p_indices[1] = EQ_PARAM_PREAMP;
     }
@@ -1137,15 +1274,17 @@ static void draw_eq_tab(void) {
         ui_draw_text(F_XS, pitems[pidx], px + bw / 2, 668, bw - 8, ALIGN_CENTER, active ? COL_WHITE : COL_GRAY);
         px += bw + 12;
     }
-    ui_draw_text(F_XS, "L2/R2 切参数  Start 保存预设", WIN_W - 40, 668, 300, ALIGN_RIGHT, COL_DIM);
+    ui_draw_text(F_XS, "Menu 切USB/内置  L2/R2 切参数", WIN_W - 40, 668, 300, ALIGN_RIGHT, COL_DIM);
 
-    draw_footer("左右选频段  上下调数值  A 开关EQ  X 切GEQ/PEQ  Y 试听音源  Start 保存  B 返回桌面");
+    draw_footer("左右选频段  上下调数值  A 开关EQ  X 切GEQ/PEQ  Y 试听  Start 保存  Menu 切设备");
 }
 
 static void draw_presets_tab(void) {
     int pcount = 0;
     EqPreset *presets = audio_ctrl_presets(&pcount);
-    const UsbAudioSettings *cfg = audio_ctrl_settings();
+    int tgt = audio_ctrl_get_eq_target();
+    EqProfile prof;
+    audio_ctrl_get_target_profile(tgt, &prof);
 
     /* 2-column preset grid (6 rows) */
     const int gx = 24, gy = 74;
@@ -1157,7 +1296,7 @@ static void draw_presets_tab(void) {
         int x = gx + col * (col_w + 14);
         int y = gy + row * (row_h + 6);
         int sel = (i == g_preset_sel);
-        int active = (strcmp(presets[i].id, cfg->active_preset_id) == 0);
+        int active = (strcmp(presets[i].id, prof.active_preset_id) == 0);
 
         ui_fill_round(x, y, col_w, row_h, 10, sel ? COL_CARD_SEL : COL_CARD);
         if (sel) ui_rect_outline(x, y, col_w, row_h, 2, COL_ACCENT);
@@ -1173,7 +1312,10 @@ static void draw_presets_tab(void) {
 
     /* Bottom daemon log viewer */
     ui_fill_round(24, 444, WIN_W - 60, 268, 12, COL_PANEL);
-    ui_draw_text(F_XS, "守护运行日志 (/tmp/usbaudio_daemon.log)", 40, 454, 480, ALIGN_LEFT, COL_ACCENT);
+    char lhdr[128];
+    snprintf(lhdr, sizeof(lhdr), "守护日志 (/tmp/usbaudio_daemon.log)  ·  当前预设作用于: %s (R2切换)",
+             audio_ctrl_eq_target_label(tgt));
+    ui_draw_text(F_XS, lhdr, 40, 454, WIN_W - 100, ALIGN_LEFT, COL_ACCENT);
 
     if (g_log_count == 0) {
         ui_draw_text(F_S, "暂无日志记录", WIN_W / 2, 560, 400, ALIGN_CENTER, COL_DIM);
@@ -1186,7 +1328,7 @@ static void draw_presets_tab(void) {
         draw_scrollbar(WIN_W - 22, 444, 8, 268, g_log_scroll, LOG_VIS_LINES, g_log_count, COL_ACCENT);
     }
 
-    draw_footer("A 应用预设  Start 存当前EQ到自定义槽  Y 重置自定义槽  X 刷新日志  L2 清空日志  B 返回");
+    draw_footer("A 应用预设  R2 切USB/内置  Start 存自定义槽  Y 重置槽  X 刷新日志  L2 清空日志");
 }
 
 static void draw_save_modal(void) {
@@ -1237,13 +1379,17 @@ static void draw_confirm_modal(void) {
 
 static void draw_menu_overlay(void) {
     ui_fill(0, 0, WIN_W, WIN_H, (SDL_Color){ 0, 0, 0, 150 });
-    int mw = 480, mh = 340;
+    int mw = 500, mh = 398;
     int mx = (WIN_W - mw) / 2, my = (WIN_H - mh) / 2;
     ui_fill_round(mx, my, mw, mh, 16, COL_BAR);
     ui_rect_outline(mx, my, mw, mh, 2, COL_ACCENT);
     ui_draw_text(F_M, "功能菜单", WIN_W / 2, my + 22, 300, ALIGN_CENTER, COL_WHITE);
 
+    char item0[64];
+    snprintf(item0, sizeof(item0), "切换 EQ 编辑对象 (当前: %s)",
+             audio_ctrl_eq_target_label(audio_ctrl_get_eq_target()));
     const char *items[MENU_ITEMS] = {
+        item0,
         "刷新设备与音量状态",
         "返回桌面 (保持后台同步)",
         "停止后台同步并退出",
@@ -1253,8 +1399,8 @@ static void draw_menu_overlay(void) {
         int iy = my + 78 + i * 58;
         int sel = (i == g_menu_sel);
         ui_fill_round(mx + 24, iy, mw - 48, 48, 10, sel ? COL_CARD_SEL : COL_CARD);
-        if (sel) ui_rect_outline(mx + 24, iy, mw - 48, 48, 2, (i == 2) ? COL_ERR : COL_ACCENT);
-        SDL_Color tc = (i == 2) ? (sel ? COL_WHITE : COL_ERR) : (sel ? COL_WHITE : COL_GRAY);
+        if (sel) ui_rect_outline(mx + 24, iy, mw - 48, 48, 2, (i == 3) ? COL_ERR : COL_ACCENT);
+        SDL_Color tc = (i == 3) ? (sel ? COL_WHITE : COL_ERR) : (sel ? COL_WHITE : COL_GRAY);
         ui_draw_text(F_S, items[i], WIN_W / 2, iy + 10, mw - 72, ALIGN_CENTER, tc);
     }
 }
@@ -1305,14 +1451,16 @@ int main(int argc, char **argv) {
     audio_ctrl_init(cwd);
     audio_ctrl_poll(&g_snap);
 
-    /* Auto-install ALSA plugin & start daemon if user opens the app */
-    if (!g_snap.eq_plugin_installed || !g_snap.asound_hooked) {
+    /* Auto-install / upgrade ALSA plugin (including pcm.!Playback) & start daemon */
+    if (!g_snap.eq_plugin_installed || !g_snap.asound_hooked || !g_snap.builtin_dmix_eq_hooked) {
         audio_ctrl_install_eq();
     }
     if (!g_snap.daemon_running) {
         audio_ctrl_daemon_start();
     }
     audio_ctrl_poll(&g_snap);
+    audio_ctrl_set_eq_target(g_snap.connected ? EQ_TARGET_USB : EQ_TARGET_BUILTIN);
+    sync_preview_device();
 
     PlatformStatus pst = {0};
     int held_dir = -1;

@@ -9,6 +9,7 @@ enum {
 };
 
 void        preview_audio_shutdown(void);
+void        preview_audio_set_device(const char *alsa_dev);
 void        preview_audio_set_mode(int mode);
 int         preview_audio_get_mode(void);
 const char *preview_audio_mode_label(int mode);

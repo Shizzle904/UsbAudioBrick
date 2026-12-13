@@ -1,8 +1,11 @@
+#define _POSIX_C_SOURCE 200809L
 #include "preview_audio.h"
 
 #include <SDL.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef M_PI
@@ -12,6 +15,7 @@
 static SDL_AudioDeviceID g_dev = 0;
 static int               g_audio_inited = 0;
 static int               g_mode = PREVIEW_OFF;
+static char              g_alsa_dev[64] = "";
 
 /* Synth & pink noise state (owned by SDL audio thread once opened) */
 static double   g_phase[5] = {0};
@@ -82,6 +86,50 @@ static void audio_cb(void *userdata, Uint8 *stream, int len) {
     }
 }
 
+static void open_preview_device(void) {
+    if (g_dev != 0) return;
+    if (!g_audio_inited) {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return;
+        g_audio_inited = 1;
+    }
+    const char *prev = getenv("AUDIODEV");
+    char saved[64] = "";
+    int had_prev = 0;
+    if (prev) {
+        snprintf(saved, sizeof(saved), "%s", prev);
+        had_prev = 1;
+    }
+    if (g_alsa_dev[0]) setenv("AUDIODEV", g_alsa_dev, 1);
+    else unsetenv("AUDIODEV");
+
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = 48000;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    want.callback = audio_cb;
+    g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+
+    if (had_prev) setenv("AUDIODEV", saved, 1);
+    else unsetenv("AUDIODEV");
+
+    if (g_dev != 0) {
+        SDL_PauseAudioDevice(g_dev, 0);
+    }
+}
+
+void preview_audio_set_device(const char *alsa_dev) {
+    const char *want = (alsa_dev && alsa_dev[0]) ? alsa_dev : "";
+    if (strcmp(g_alsa_dev, want) == 0) return;
+    snprintf(g_alsa_dev, sizeof(g_alsa_dev), "%s", want);
+    if (g_dev != 0) {
+        SDL_CloseAudioDevice(g_dev);
+        g_dev = 0;
+        if (g_mode != PREVIEW_OFF) open_preview_device();
+    }
+}
+
 void preview_audio_set_mode(int mode) {
     if (mode < 0 || mode >= PREVIEW_COUNT) mode = PREVIEW_OFF;
     g_mode = mode;
@@ -93,25 +141,7 @@ void preview_audio_set_mode(int mode) {
         }
         return;
     }
-
-    if (!g_audio_inited) {
-        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return;
-        g_audio_inited = 1;
-    }
-
-    if (g_dev == 0) {
-        SDL_AudioSpec want, have;
-        SDL_zero(want);
-        want.freq = 48000;
-        want.format = AUDIO_S16SYS;
-        want.channels = 2;
-        want.samples = 1024;
-        want.callback = audio_cb;
-        g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-        if (g_dev != 0) {
-            SDL_PauseAudioDevice(g_dev, 0);
-        }
-    }
+    open_preview_device();
 }
 
 int preview_audio_get_mode(void) {

@@ -18,6 +18,7 @@ static char             g_appdir[256] = ".";
 static char             g_settings_path[320];
 static char             g_presets_path[320];
 static UsbAudioSettings g_settings;
+static int              g_eq_target = EQ_TARGET_USB;
 static EqPreset         g_presets[USBEQ_MAX_PRESETS];
 static int              g_preset_count = USBEQ_MAX_PRESETS;
 
@@ -72,11 +73,14 @@ void audio_ctrl_init(const char *appdir) {
 void audio_ctrl_poll(AudioSnapshot *snap) {
     memset(snap, 0, sizeof(*snap));
     snap->card_index = -1;
+    snap->builtin_card_index = 0;
     snap->daemon_pid = read_daemon_pid();
     snap->daemon_running = (snap->daemon_pid > 0) ? 1 : 0;
     snap->boot_autostart = (access(USBEQ_BOOT_FILE, F_OK) == 0) ? 1 : 0;
     snap->eq_plugin_installed = (access(USBEQ_PLUGIN_DST, F_OK) == 0) ? 1 : 0;
     snap->asound_hooked = file_contains("/etc/asound.conf", "BEGIN USBAUDIO_EQ");
+    snap->builtin_dmix_eq_hooked = file_contains("/etc/asound.conf", "pcm.!Playback");
+    snap->builtin_eq_enabled = g_settings.builtin_eq.eq_enabled ? 1 : 0;
     snap->vol_curve = g_settings.vol_curve;
 
     FILE *fp = fopen(USBEQ_STATE_PATH, "rb");
@@ -143,6 +147,18 @@ void audio_ctrl_poll(AudioSnapshot *snap) {
     if (cJSON_IsString(v) && v->valuestring) snprintf(snap->hid_name, sizeof(snap->hid_name), "%s", v->valuestring);
     v = cJSON_GetObjectItemCaseSensitive(root, "hid_last_key");
     if (cJSON_IsString(v) && v->valuestring) snprintf(snap->hid_last_key, sizeof(snap->hid_last_key), "%s", v->valuestring);
+
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_card_index");
+    if (cJSON_IsNumber(v)) snap->builtin_card_index = v->valueint;
+    v = cJSON_GetObjectItemCaseSensitive(root, "hp_plugged");
+    if (cJSON_IsBool(v)) snap->hp_plugged = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) snap->hp_plugged = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_eq_enabled");
+    if (cJSON_IsBool(v)) snap->builtin_eq_enabled = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) snap->builtin_eq_enabled = v->valueint ? 1 : 0;
+    v = cJSON_GetObjectItemCaseSensitive(root, "builtin_dmix_eq_hooked");
+    if (cJSON_IsBool(v)) snap->builtin_dmix_eq_hooked = cJSON_IsTrue(v) ? 1 : 0;
+    else if (cJSON_IsNumber(v)) snap->builtin_dmix_eq_hooked = v->valueint ? 1 : 0;
 
     cJSON_Delete(root);
 }
@@ -390,25 +406,53 @@ UsbAudioSettings *audio_ctrl_settings(void) {
     return &g_settings;
 }
 
+int audio_ctrl_get_eq_target(void) {
+    return g_eq_target;
+}
+
+void audio_ctrl_set_eq_target(int target) {
+    g_eq_target = (target == EQ_TARGET_BUILTIN) ? EQ_TARGET_BUILTIN : EQ_TARGET_USB;
+}
+
+const char *audio_ctrl_eq_target_label(int target) {
+    return (target == EQ_TARGET_BUILTIN) ? "内置声卡" : "USB DAC";
+}
+
+void audio_ctrl_get_target_profile(int target, EqProfile *out) {
+    eq_settings_get_profile(&g_settings, target, out);
+}
+
+void audio_ctrl_set_target_profile(int target, const EqProfile *src) {
+    eq_settings_set_profile(&g_settings, target, src);
+}
+
 EqPreset *audio_ctrl_presets(int *out_count) {
     if (out_count) *out_count = g_preset_count;
     return g_presets;
 }
 
-const char *audio_ctrl_active_preset_name(void) {
+const char *audio_ctrl_preset_name_for_target(int target) {
+    EqProfile prof;
+    eq_settings_get_profile(&g_settings, target, &prof);
     for (int i = 0; i < g_preset_count; i++) {
-        if (strcmp(g_presets[i].id, g_settings.active_preset_id) == 0) {
+        if (strcmp(g_presets[i].id, prof.active_preset_id) == 0) {
             return g_presets[i].name;
         }
     }
-    if (strcmp(g_settings.active_preset_id, "modified") == 0) return "已微调 (未保存)";
-    return g_settings.active_preset_id[0] ? g_settings.active_preset_id : "平直原声";
+    if (strcmp(prof.active_preset_id, "modified") == 0) return "已微调 (未保存)";
+    return prof.active_preset_id[0] ? prof.active_preset_id : "平直原声";
+}
+
+const char *audio_ctrl_active_preset_name(void) {
+    return audio_ctrl_preset_name_for_target(g_eq_target);
 }
 
 void audio_ctrl_push_eq_live(void) {
-    UsbEqShm shm;
-    eq_settings_to_shm(&g_settings, &shm);
-    eq_shm_write(&shm, 1);
+    UsbEqShm shm_usb, shm_bi;
+    eq_settings_to_shm(&g_settings, &shm_usb);
+    eq_shm_write(&shm_usb, 1);
+    eq_profile_to_shm(&g_settings.builtin_eq, &shm_bi);
+    eq_shm_write_builtin(&shm_bi);
 }
 
 int audio_ctrl_save_settings(void) {
@@ -421,7 +465,10 @@ int audio_ctrl_save_settings(void) {
 
 int audio_ctrl_apply_preset(int idx) {
     if (idx < 0 || idx >= g_preset_count) return -1;
-    eq_apply_preset_to_settings(&g_presets[idx], &g_settings);
+    EqProfile prof;
+    eq_settings_get_profile(&g_settings, g_eq_target, &prof);
+    eq_apply_preset_to_profile(&g_presets[idx], &prof);
+    eq_settings_set_profile(&g_settings, g_eq_target, &prof);
     return audio_ctrl_save_settings();
 }
 
@@ -430,14 +477,17 @@ int audio_ctrl_save_custom_preset(int custom_slot_idx) {
     int idx = USBEQ_BUILTIN_PRESETS + custom_slot_idx;
     if (idx >= g_preset_count) return -1;
 
+    EqProfile prof;
+    eq_settings_get_profile(&g_settings, g_eq_target, &prof);
     EqPreset *dst = &g_presets[idx];
-    dst->eq_mode = g_settings.eq_mode;
-    dst->auto_preamp = g_settings.auto_preamp;
-    dst->preamp_db = g_settings.preamp_db;
+    dst->eq_mode = prof.eq_mode;
+    dst->auto_preamp = prof.auto_preamp;
+    dst->preamp_db = prof.preamp_db;
     for (int i = 0; i < USBEQ_MAX_BANDS; i++) {
-        dst->bands[i] = g_settings.bands[i];
+        dst->bands[i] = prof.bands[i];
     }
-    snprintf(g_settings.active_preset_id, sizeof(g_settings.active_preset_id), "%s", dst->id);
+    snprintf(prof.active_preset_id, sizeof(prof.active_preset_id), "%s", dst->id);
+    eq_settings_set_profile(&g_settings, g_eq_target, &prof);
 
     int rc = eq_save_presets_json(g_presets_path, g_presets, g_preset_count);
     if (rc == 0) rc = audio_ctrl_save_settings();

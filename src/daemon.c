@@ -571,6 +571,75 @@ static int find_usb_card_index(void) {
     return -1;
 }
 
+static int find_builtin_card_index(void) {
+    int idx = snd_card_get_index("audiocodec");
+    if (idx >= 0) return idx;
+    for (int i = 0; i < 8; i++) {
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/asound/card%d/id", i);
+        FILE *fp = fopen(p, "r");
+        if (!fp) continue;
+        char id[64] = "";
+        int match = 0;
+        if (fgets(id, (int)sizeof(id), fp)) {
+            size_t l = strlen(id);
+            while (l > 0 && (id[l - 1] == '\n' || id[l - 1] == '\r' || id[l - 1] == ' ')) id[--l] = '\0';
+            if (strcmp(id, "audiocodec") == 0) match = 1;
+        }
+        fclose(fp);
+        if (match) return i;
+    }
+    return -1;
+}
+
+/* ==================== Built-in 3.5mm Audio Jack monitor (read-only, NO EVIOCGRAB!) ==================== */
+static int g_jack_fd = -1;
+static int g_hp_plugged = 0;
+
+static void jack_close(void) {
+    if (g_jack_fd >= 0) {
+        close(g_jack_fd);
+        g_jack_fd = -1;
+    }
+}
+
+static void jack_open_if_needed(void) {
+    if (g_jack_fd >= 0) return;
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "event", 5) != 0) continue;
+        if (de->d_name[5] < '0' || de->d_name[5] > '9') continue;
+        char dev_path[280];
+        snprintf(dev_path, sizeof(dev_path), "/dev/input/%s", de->d_name);
+        int fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        char name[128] = "";
+        if (ioctl(fd, EVIOCGNAME(sizeof(name)), name) < 0 ||
+            (!strstr(name, "Audio Jack") && !strstr(name, "Headphone") && !strstr(name, "audiocodec"))) {
+            close(fd);
+            continue;
+        }
+        unsigned long swbits[(SW_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)];
+        memset(swbits, 0, sizeof(swbits));
+        if (ioctl(fd, EVIOCGBIT(EV_SW, sizeof(swbits)), swbits) < 0 ||
+            !ev_test_bit(SW_HEADPHONE_INSERT, swbits, sizeof(swbits))) {
+            close(fd);
+            continue;
+        }
+        unsigned long swstate[(SW_MAX + sizeof(unsigned long) * 8) / (sizeof(unsigned long) * 8)];
+        memset(swstate, 0, sizeof(swstate));
+        if (ioctl(fd, EVIOCGSW(sizeof(swstate)), swstate) >= 0) {
+            g_hp_plugged = ev_test_bit(SW_HEADPHONE_INSERT, swstate, sizeof(swstate)) ? 1 : 0;
+        }
+        g_jack_fd = fd;
+        log_msg("[JACK] Monitoring %s (%s), hp_plugged=%d", de->d_name, name, g_hp_plugged);
+        break;
+    }
+    closedir(dir);
+}
+
 static void get_card_name(int card_idx, char *buf, size_t sz) {
     char *longname = NULL;
     if (snd_card_get_longname(card_idx, &longname) == 0 && longname) {
@@ -617,6 +686,9 @@ typedef struct {
     char  hid_dev[32];
     char  hid_name[128];
     char  hid_last_key[48];
+    int   builtin_card_idx;
+    int   hp_plugged;
+    int   builtin_eq_enabled;
 } DaemonState;
 
 static void refresh_state_hid_info(DaemonState *st) {
@@ -907,6 +979,22 @@ static void write_state_json(const DaemonState *st) {
     cJSON_AddStringToObject(root, "hid_name", st->hid_name);
     cJSON_AddStringToObject(root, "hid_last_key", st->hid_last_key);
 
+    /* Built-in audiocodec metadata (strictly additive; preserves legacy USB fields) */
+    cJSON_AddNumberToObject(root, "builtin_card_index", st->builtin_card_idx);
+    cJSON_AddStringToObject(root, "builtin_card_name", "audiocodec");
+    cJSON *brates = cJSON_CreateArray();
+    static const int k_builtin_rates[4] = { 44100, 48000, 96000, 192000 };
+    for (int i = 0; i < 4; i++) cJSON_AddItemToArray(brates, cJSON_CreateNumber(k_builtin_rates[i]));
+    cJSON_AddItemToObject(root, "builtin_rates", brates);
+    cJSON *bfmts = cJSON_CreateArray();
+    cJSON_AddItemToArray(bfmts, cJSON_CreateString("S16_LE"));
+    cJSON_AddItemToArray(bfmts, cJSON_CreateString("S24_LE"));
+    cJSON_AddItemToObject(root, "builtin_formats", bfmts);
+    cJSON_AddBoolToObject(root, "hp_plugged", st->hp_plugged ? 1 : 0);
+    cJSON_AddBoolToObject(root, "builtin_eq_enabled", st->builtin_eq_enabled ? 1 : 0);
+    cJSON_AddBoolToObject(root, "builtin_dmix_eq_hooked",
+                          file_contains_marker("/etc/asound.conf", "pcm.!Playback") ? 1 : 0);
+
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!out) return;
@@ -928,9 +1016,11 @@ static void load_settings_and_push_shm(UsbAudioSettings *cfg) {
     char spath[320];
     snprintf(spath, sizeof(spath), "%s/settings.json", g_appdir);
     eq_load_settings_json(spath, cfg);
-    UsbEqShm shm;
-    eq_settings_to_shm(cfg, &shm);
-    eq_shm_write(&shm, 1);
+    UsbEqShm shm_usb, shm_bi;
+    eq_settings_to_shm(cfg, &shm_usb);
+    eq_shm_write(&shm_usb, 1);
+    eq_profile_to_shm(&cfg->builtin_eq, &shm_bi);
+    eq_shm_write_builtin(&shm_bi);
 }
 
 int main(int argc, char **argv) {
@@ -972,10 +1062,14 @@ int main(int argc, char **argv) {
 
     hid_init_slots();
     hid_rescan_usb_devices();
+    jack_open_if_needed();
 
     DaemonState st;
     memset(&st, 0, sizeof(st));
     st.card_idx = -1;
+    st.builtin_card_idx = find_builtin_card_index();
+    st.hp_plugged = g_hp_plugged;
+    st.builtin_eq_enabled = cfg.builtin_eq.eq_enabled ? 1 : 0;
     refresh_state_hid_info(&st);
 
     int last_vol = -1;
@@ -1014,8 +1108,10 @@ int main(int argc, char **argv) {
         if (access(USBEQ_RELOAD_FLAG, F_OK) == 0) {
             unlink(USBEQ_RELOAD_FLAG);
             load_settings_and_push_shm(&cfg);
+            st.builtin_eq_enabled = cfg.builtin_eq.eq_enabled ? 1 : 0;
             force_sync = 1;
-            log_msg("Reloaded settings (curve=%d, eq=%d)", cfg.vol_curve, cfg.eq_enabled);
+            log_msg("Reloaded settings (curve=%d, usb_eq=%d, builtin_eq=%d)",
+                    cfg.vol_curve, cfg.eq_enabled, cfg.builtin_eq.eq_enabled);
         }
 
         int shm_vol = -1;
@@ -1110,10 +1206,16 @@ int main(int argc, char **argv) {
             }
             last_vol = sys_vol;
             last_muted = muted;
+            st.builtin_card_idx = find_builtin_card_index();
+            st.hp_plugged = g_hp_plugged;
+            st.builtin_eq_enabled = cfg.builtin_eq.eq_enabled ? 1 : 0;
             refresh_state_hid_info(&st);
             write_state_json(&st);
             state_dirty = 0;
         } else if (state_dirty) {
+            st.builtin_card_idx = find_builtin_card_index();
+            st.hp_plugged = g_hp_plugged;
+            st.builtin_eq_enabled = cfg.builtin_eq.eq_enabled ? 1 : 0;
             refresh_state_hid_info(&st);
             write_state_json(&st);
             state_dirty = 0;
@@ -1134,6 +1236,15 @@ int main(int argc, char **argv) {
         if (inotify_fd >= 0 && nfds < 16) {
             ino_slot = (int)nfds;
             fds[nfds].fd = inotify_fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        int jack_slot = -1;
+        jack_open_if_needed();
+        if (g_jack_fd >= 0 && nfds < 16) {
+            jack_slot = (int)nfds;
+            fds[nfds].fd = g_jack_fd;
             fds[nfds].events = POLLIN;
             fds[nfds].revents = 0;
             nfds++;
@@ -1197,6 +1308,33 @@ int main(int argc, char **argv) {
                 if (need_hid_rescan) {
                     usleep(50000);
                     if (hid_rescan_usb_devices()) state_dirty = 1;
+                }
+            }
+
+            /* Handle built-in 3.5mm Audio Jack switch events (read-only) */
+            if (jack_slot >= 0 && g_jack_fd >= 0) {
+                short jrev = fds[jack_slot].revents;
+                if (jrev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    jack_close();
+                } else if (jrev & POLLIN) {
+                    struct input_event jev[16];
+                    ssize_t nr;
+                    while ((nr = read(g_jack_fd, jev, sizeof(jev))) > 0) {
+                        size_t cnt = (size_t)nr / sizeof(struct input_event);
+                        for (size_t k = 0; k < cnt; k++) {
+                            if (jev[k].type == EV_SW && jev[k].code == SW_HEADPHONE_INSERT) {
+                                int plugged = jev[k].value ? 1 : 0;
+                                if (plugged != g_hp_plugged) {
+                                    g_hp_plugged = plugged;
+                                    log_msg("[JACK] 3.5mm Headphone %s", plugged ? "inserted" : "removed");
+                                    state_dirty = 1;
+                                }
+                            }
+                        }
+                    }
+                    if (nr == 0 || (nr < 0 && errno != EAGAIN && errno != EINTR)) {
+                        jack_close();
+                    }
                 }
             }
 
@@ -1313,6 +1451,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    jack_close();
     hid_close_all();
     shmvar_close();
     if (ctl0) snd_ctl_close(ctl0);

@@ -42,8 +42,9 @@ install_eq() {
         return 1
     fi
     mkdir -p /usr/lib/alsa-lib
-    cp -f "$PLUGIN_SRC" "$PLUGIN_DST"
-    chmod 755 "$PLUGIN_DST"
+    cp -f "$PLUGIN_SRC" "${PLUGIN_DST}.tmp"
+    chmod 755 "${PLUGIN_DST}.tmp"
+    mv -f "${PLUGIN_DST}.tmp" "$PLUGIN_DST"
 
     if [ ! -f "$ASOUND_ORIG" ] && [ -f "$ASOUND" ]; then
         if grep -q "BEGIN USBAUDIO_EQ" "$ASOUND" 2>/dev/null; then
@@ -126,6 +127,24 @@ pcm.!plughw {
             card $CARD
             device $DEV
             subdevice $SUBDEV
+        }
+    }
+}
+pcm.!Playback {
+    type plug
+    slave.pcm {
+        type usbeq
+        card audiocodec
+        slave.pcm {
+            type softvol
+            slave.pcm PlaybackDmix
+            control {
+                name "Soft Volume Master"
+                card audiocodec
+            }
+            min_dB -51.0
+            max_dB 0.0
+            resolution 256
         }
     }
 }

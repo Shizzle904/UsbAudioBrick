@@ -34,6 +34,10 @@ typedef struct {
     char   hid_dev[32];
     char   hid_name[128];
     char   hid_last_key[48];
+    int    builtin_card_index;
+    int    hp_plugged;
+    int    builtin_eq_enabled;
+    int    builtin_dmix_eq_hooked;
 } AudioSnapshot;
 
 typedef struct {
@@ -77,8 +81,14 @@ int  audio_ctrl_uninstall_eq(void);
 int  audio_ctrl_set_boot_autostart(int enable);
 
 UsbAudioSettings *audio_ctrl_settings(void);
+int               audio_ctrl_get_eq_target(void);
+void              audio_ctrl_set_eq_target(int target);
+const char       *audio_ctrl_eq_target_label(int target);
+void              audio_ctrl_get_target_profile(int target, EqProfile *out);
+void              audio_ctrl_set_target_profile(int target, const EqProfile *src);
 EqPreset         *audio_ctrl_presets(int *out_count);
 const char       *audio_ctrl_active_preset_name(void);
+const char       *audio_ctrl_preset_name_for_target(int target);
 
 void audio_ctrl_push_eq_live(void);
 int  audio_ctrl_save_settings(void);

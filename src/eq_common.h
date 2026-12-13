@@ -8,8 +8,9 @@
 extern "C" {
 #endif
 
-#define USBEQ_SHM_PATH        "/tmp/usbeq_params.bin"
-#define USBEQ_STATE_PATH      "/tmp/usbaudio_state.json"
+#define USBEQ_SHM_PATH         "/tmp/usbeq_params.bin"
+#define USBEQ_BUILTIN_SHM_PATH "/tmp/usbeq_builtin_params.bin"
+#define USBEQ_STATE_PATH       "/tmp/usbaudio_state.json"
 #define USBEQ_DAEMON_PID      "/tmp/usbaudio_daemon.pid"
 #define USBEQ_DAEMON_LOG      "/tmp/usbaudio_daemon.log"
 #define USBEQ_RELOAD_FLAG     "/tmp/usbaudio_reload"
@@ -74,6 +75,21 @@ typedef struct {
     UsbEqBand bands[USBEQ_MAX_BANDS];
 } EqPreset;
 
+enum {
+    EQ_TARGET_USB     = 0,
+    EQ_TARGET_BUILTIN = 1,
+    EQ_TARGET_COUNT   = 2
+};
+
+typedef struct {
+    int       eq_enabled;
+    char      active_preset_id[32];
+    int       eq_mode;
+    int       auto_preamp;
+    float     preamp_db;
+    UsbEqBand bands[USBEQ_MAX_BANDS];
+} EqProfile;
+
 typedef struct {
     int       vol_curve;
     int       eq_enabled;
@@ -83,6 +99,7 @@ typedef struct {
     int       auto_preamp;
     float     preamp_db;
     UsbEqBand bands[USBEQ_MAX_BANDS];
+    EqProfile builtin_eq;
 } UsbAudioSettings;
 
 typedef struct {
@@ -98,11 +115,18 @@ float  eq_compute_effective_preamp_db_sr(const UsbEqShm *p, double sample_rate);
 float  eq_compute_effective_preamp_db(const UsbEqShm *p);
 
 void   eq_init_builtin_presets(EqPreset *presets, int *out_count);
+void   eq_profile_default(EqProfile *p, int enabled_default);
+void   eq_apply_preset_to_profile(const EqPreset *preset, EqProfile *dst);
+void   eq_profile_to_shm(const EqProfile *p, UsbEqShm *shm);
 void   eq_settings_default(UsbAudioSettings *s);
 void   eq_apply_preset_to_settings(const EqPreset *p, UsbAudioSettings *s);
 void   eq_settings_to_shm(const UsbAudioSettings *s, UsbEqShm *shm);
+void   eq_settings_get_profile(const UsbAudioSettings *s, int target, EqProfile *out);
+void   eq_settings_set_profile(UsbAudioSettings *s, int target, const EqProfile *src);
 
+int    eq_shm_write_path(const char *shm_path, const UsbEqShm *src, int preserve_sw_vol);
 int    eq_shm_write(const UsbEqShm *src, int preserve_sw_vol);
+int    eq_shm_write_builtin(const UsbEqShm *src);
 int    eq_shm_set_sw_vol(int active, float gain);
 
 int    eq_load_settings_json(const char *path, UsbAudioSettings *s);

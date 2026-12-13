@@ -26,6 +26,9 @@ typedef struct {
 
 typedef struct {
     snd_pcm_extplug_t ext;
+    int               is_usb_card;
+    int               sunxi_s24_msb_fix; /* Allwinner sun50iw10-codec TX_FIFO_MODE=00 reads TXDATA[31:8] */
+    const char       *shm_path;
     const UsbEqShm   *shm;
     uint32_t          last_ver;
     time_t            last_map_try;
@@ -51,12 +54,12 @@ typedef struct {
 } UsbEqPriv;
 
 static void try_map_shm(UsbEqPriv *priv) {
-    if (priv->shm) return;
+    if (priv->shm || !priv->shm_path || !priv->shm_path[0]) return;
     time_t now = time(NULL);
     if (now - priv->last_map_try < 2) return;
     priv->last_map_try = now;
 
-    int fd = open(USBEQ_SHM_PATH, O_RDONLY);
+    int fd = open(priv->shm_path, O_RDONLY);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(UsbEqShm)) {
@@ -118,8 +121,9 @@ static void update_params_if_needed(UsbEqPriv *priv, int force) {
     }
     priv->last_ver = snap.version;
     priv->eq_enabled = snap.enabled ? 1 : 0;
-    priv->sw_vol_active = snap.sw_vol_active ? 1 : 0;
-    priv->sw_vol_lin = snap.sw_vol_active ? (double)snap.sw_vol_gain : 1.0;
+    /* Built-in audiocodec uses native hardware mixer (keymon); never apply USB sw_vol fallback */
+    priv->sw_vol_active = (priv->is_usb_card && snap.sw_vol_active) ? 1 : 0;
+    priv->sw_vol_lin = priv->sw_vol_active ? (double)snap.sw_vol_gain : 1.0;
     if (priv->sw_vol_lin < 0.0) priv->sw_vol_lin = 0.0;
     if (priv->sw_vol_lin > 1.0) priv->sw_vol_lin = 1.0;
 
@@ -240,7 +244,7 @@ static inline double read_sample(snd_pcm_format_t fmt, const uint8_t *p) {
 }
 
 static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x,
-                                uint32_t *rng, int apply_dsp_limit) {
+                                uint32_t *rng, int apply_dsp_limit, int sunxi_s24_msb_fix) {
     if (apply_dsp_limit) {
         x = soft_limit(x);
     }
@@ -267,7 +271,9 @@ static inline void write_sample(snd_pcm_format_t fmt, uint8_t *p, double x,
         long v = lrint(x * 8388608.0);
         if (v > 8388607) v = 8388607;
         if (v < -8388608) v = -8388608;
-        int32_t s = (int32_t)(v & 0x00ffffff);
+        int32_t s = sunxi_s24_msb_fix
+                    ? (int32_t)((uint32_t)v << 8)
+                    : (int32_t)(v & 0x00ffffff);
         memcpy(p, &s, 4);
         break;
     }
@@ -368,6 +374,31 @@ static void transfer_stereo_interleaved(UsbEqPriv *priv,
                 }
             }
             sp += chunk * 4;
+        } else if (fmt == SND_PCM_FORMAT_S24_LE) {
+            const int32_t *s24 = (const int32_t *)sp;
+            const double inv = 1.0 / 8388608.0;
+            if (rleft == 0) {
+                const double scale = inv * g;
+                for (size_t i = 0; i < chunk; i++) {
+                    int32_t vl = (s24[i * 2] << 8) >> 8;
+                    int32_t vr = (s24[i * 2 + 1] << 8) >> 8;
+                    buf_l[i] = (double)vl * scale;
+                    buf_r[i] = (double)vr * scale;
+                }
+            } else {
+                for (size_t i = 0; i < chunk; i++) {
+                    if (rleft > 0) {
+                        g += step;
+                        if (--rleft == 0) g = tgt;
+                    }
+                    double scale = inv * g;
+                    int32_t vl = (s24[i * 2] << 8) >> 8;
+                    int32_t vr = (s24[i * 2 + 1] << 8) >> 8;
+                    buf_l[i] = (double)vl * scale;
+                    buf_r[i] = (double)vr * scale;
+                }
+            }
+            sp += chunk * 8;
         } else if (fmt == SND_PCM_FORMAT_S32_LE) {
             const int32_t *s32 = (const int32_t *)sp;
             const double inv = 1.0 / 2147483648.0;
@@ -428,6 +459,28 @@ static void transfer_stereo_interleaved(UsbEqPriv *priv,
                 d16[i * 2 + 1] = (int16_t)vr;
             }
             dp += chunk * 4;
+        } else if (fmt == SND_PCM_FORMAT_S24_LE) {
+            int32_t *d24 = (int32_t *)dp;
+            if (priv->sunxi_s24_msb_fix) {
+                for (size_t i = 0; i < chunk; i++) {
+                    long vl = lrint(soft_limit(buf_l[i]) * 8388608.0);
+                    long vr = lrint(soft_limit(buf_r[i]) * 8388608.0);
+                    if (vl > 8388607) vl = 8388607; else if (vl < -8388608) vl = -8388608;
+                    if (vr > 8388607) vr = 8388607; else if (vr < -8388608) vr = -8388608;
+                    d24[i * 2]     = (int32_t)((uint32_t)vl << 8);
+                    d24[i * 2 + 1] = (int32_t)((uint32_t)vr << 8);
+                }
+            } else {
+                for (size_t i = 0; i < chunk; i++) {
+                    long vl = lrint(soft_limit(buf_l[i]) * 8388608.0);
+                    long vr = lrint(soft_limit(buf_r[i]) * 8388608.0);
+                    if (vl > 8388607) vl = 8388607; else if (vl < -8388608) vl = -8388608;
+                    if (vr > 8388607) vr = 8388607; else if (vr < -8388608) vr = -8388608;
+                    d24[i * 2]     = (int32_t)(vl & 0x00ffffff);
+                    d24[i * 2 + 1] = (int32_t)(vr & 0x00ffffff);
+                }
+            }
+            dp += chunk * 8;
         } else if (fmt == SND_PCM_FORMAT_S32_LE) {
             int32_t *d32 = (int32_t *)dp;
             for (size_t i = 0; i < chunk; i++) {
@@ -481,18 +534,52 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
 
     const int dsp_active = (priv->eq_enabled || priv->sw_vol_active ||
                             priv->ramp_left > 0 || fabs(priv->cur_gain - 1.0) > 1e-5) ? 1 : 0;
+    const int sunxi_s24_shift = (priv->sunxi_s24_msb_fix && dfmt == SND_PCM_FORMAT_S24_LE) ? 1 : 0;
 
-    /* Zero-cost bypass only when EQ off, no sw_vol, same format, and gain ramp settled at 1.0 */
+    /* Zero-cost bypass when EQ off, no sw_vol, same format, and gain ramp settled at 1.0.
+     * For Allwinner sun50iw10-codec hw S24_LE (TX_FIFO_MODE=00), left-shift [23:0] -> [31:8] losslessly. */
     if (!dsp_active && sfmt == dfmt) {
+        if (sunxi_s24_shift) {
+            if (ext->channels == 2 &&
+                is_interleaved_stereo(src_areas, 32u) &&
+                is_interleaved_stereo(dst_areas, 32u)) {
+                const uint32_t *sp32 = (const uint32_t *)((const uint8_t *)src_areas[0].addr +
+                                       (src_areas[0].first + src_offset * src_areas[0].step) / 8);
+                uint32_t *dp32 = (uint32_t *)((uint8_t *)dst_areas[0].addr +
+                                 (dst_areas[0].first + dst_offset * dst_areas[0].step) / 8);
+                size_t n = (size_t)size * 2;
+                for (size_t i = 0; i < n; i++) {
+                    dp32[i] = sp32[i] << 8;
+                }
+                return (snd_pcm_sframes_t)size;
+            }
+            for (unsigned int ch = 0; ch < ext->channels; ch++) {
+                const uint8_t *sp = (const uint8_t *)src_areas[ch].addr +
+                                    (src_areas[ch].first + src_offset * src_areas[ch].step) / 8;
+                uint8_t *dp = (uint8_t *)dst_areas[ch].addr +
+                              (dst_areas[ch].first + dst_offset * dst_areas[ch].step) / 8;
+                const size_t sstep = src_areas[ch].step / 8;
+                const size_t dstep = dst_areas[ch].step / 8;
+                for (snd_pcm_uframes_t f = 0; f < size; f++) {
+                    uint32_t w;
+                    memcpy(&w, sp, 4);
+                    w <<= 8;
+                    memcpy(dp, &w, 4);
+                    sp += sstep;
+                    dp += dstep;
+                }
+            }
+            return (snd_pcm_sframes_t)size;
+        }
         snd_pcm_areas_copy(dst_areas, dst_offset, src_areas, src_offset,
                            ext->channels, size, sfmt);
         return (snd_pcm_sframes_t)size;
     }
 
-    /* Fast path: interleaved stereo with matching S16_LE / S32_LE / FLOAT_LE format */
+    /* Fast path: interleaved stereo with matching S16_LE / S24_LE / S32_LE / FLOAT_LE format */
     if (ext->channels == 2 && sfmt == dfmt &&
-        (sfmt == SND_PCM_FORMAT_S16_LE || sfmt == SND_PCM_FORMAT_S32_LE ||
-         sfmt == SND_PCM_FORMAT_FLOAT_LE)) {
+        (sfmt == SND_PCM_FORMAT_S16_LE || sfmt == SND_PCM_FORMAT_S24_LE ||
+         sfmt == SND_PCM_FORMAT_S32_LE || sfmt == SND_PCM_FORMAT_FLOAT_LE)) {
         unsigned int sbits = (sfmt == SND_PCM_FORMAT_S16_LE) ? 16u : 32u;
         if (is_interleaved_stereo(src_areas, sbits) &&
             is_interleaved_stereo(dst_areas, sbits)) {
@@ -541,7 +628,7 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
                 bs->z2[ch] = c->b2 * x - c->a2 * y;
                 x = y;
             }
-            write_sample(dfmt, dp, x, &priv->dither_rng, dsp_active);
+            write_sample(dfmt, dp, x, &priv->dither_rng, dsp_active, priv->sunxi_s24_msb_fix);
             sp += sstep;
             dp += dstep;
         }
@@ -574,7 +661,7 @@ static snd_pcm_sframes_t usbeq_transfer(snd_pcm_extplug_t *ext,
                 const size_t sstep = src_areas[ch].step / 8;
                 const size_t dstep = dst_areas[ch].step / 8;
                 for (snd_pcm_uframes_t f = 0; f < size; f++) {
-                    write_sample(dfmt, dp, read_sample(sfmt, sp), &priv->dither_rng, 0);
+                    write_sample(dfmt, dp, read_sample(sfmt, sp), &priv->dither_rng, 0, priv->sunxi_s24_msb_fix);
                     sp += sstep;
                     dp += dstep;
                 }
@@ -625,6 +712,34 @@ static int is_usb_audio_card(int card_idx) {
     return (access(p, F_OK) == 0) ? 1 : 0;
 }
 
+static int is_builtin_audiocodec(int card_idx) {
+    if (card_idx < 0) return 0;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/asound/card%d/id", card_idx);
+    FILE *fp = fopen(p, "r");
+    if (!fp) return 0;
+    char id[64] = "";
+    int match = 0;
+    if (fgets(id, (int)sizeof(id), fp)) {
+        size_t l = strlen(id);
+        while (l > 0 && (id[l - 1] == '\n' || id[l - 1] == '\r' || id[l - 1] == ' ')) id[--l] = '\0';
+        if (strcmp(id, "audiocodec") == 0) match = 1;
+    }
+    fclose(fp);
+    return match;
+}
+
+static int slave_is_hw_pcm(snd_config_t *pcm_conf) {
+    if (!pcm_conf || snd_config_get_type(pcm_conf) != SND_CONFIG_TYPE_COMPOUND) return 0;
+    snd_config_t *tconf = NULL;
+    const char *tstr = NULL;
+    if (snd_config_search(pcm_conf, "type", &tconf) == 0 &&
+        snd_config_get_string(tconf, &tstr) == 0 && tstr && strcmp(tstr, "hw") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 extern int _snd_pcm_hw_open(snd_pcm_t **pcmp, const char *name,
                             snd_config_t *root, snd_config_t *conf,
                             snd_pcm_stream_t stream, int mode);
@@ -660,21 +775,42 @@ SND_PCM_PLUGIN_DEFINE_FUNC(usbeq) {
         return -EINVAL;
     }
 
-    /* Passthrough directly to hw for capture streams or non-USB cards (e.g. built-in audiocodec) */
-    if (stream != SND_PCM_STREAM_PLAYBACK || !is_usb_audio_card(card_idx)) {
-        err = snd_config_search(sconf, "pcm", &pcm_conf);
-        if (err < 0 || !pcm_conf) {
-            SNDERR("usbeq: slave.pcm is not defined");
-            return -EINVAL;
+    int is_usb = is_usb_audio_card(card_idx);
+    int is_builtin = (!is_usb && is_builtin_audiocodec(card_idx));
+    int is_hw_slave = (snd_config_search(sconf, "pcm", &pcm_conf) == 0 &&
+                       pcm_conf && slave_is_hw_pcm(pcm_conf)) ? 1 : 0;
+
+    /* Passthrough directly to hw for capture streams or unknown non-USB/non-audiocodec cards */
+    if (stream != SND_PCM_STREAM_PLAYBACK || (!is_usb && !is_builtin)) {
+        if (is_hw_slave) {
+            return _snd_pcm_hw_open(pcmp, name, root, pcm_conf, stream, mode);
         }
-        return _snd_pcm_hw_open(pcmp, name, root, pcm_conf, stream, mode);
+        /* Non-hw slave fallback: create a passthrough extplug with no SHM mapping */
+        UsbEqPriv *pass = calloc(1, sizeof(*pass));
+        if (!pass) return -ENOMEM;
+        pass->is_usb_card = 0;
+        pass->shm_path = NULL;
+        pass->ext.version = SND_PCM_EXTPLUG_VERSION;
+        pass->ext.name = "USB Audio EQ Passthrough";
+        pass->ext.callback = &usbeq_callback;
+        pass->ext.private_data = pass;
+        err = snd_pcm_extplug_create(&pass->ext, name, root, sconf, stream, mode);
+        if (err < 0) {
+            free(pass);
+            return err;
+        }
+        *pcmp = pass->ext.pcm;
+        return 0;
     }
 
     UsbEqPriv *priv = calloc(1, sizeof(*priv));
     if (!priv) return -ENOMEM;
 
+    priv->is_usb_card = is_usb;
+    priv->sunxi_s24_msb_fix = (is_builtin && is_hw_slave) ? 1 : 0;
+    priv->shm_path = is_usb ? USBEQ_SHM_PATH : USBEQ_BUILTIN_SHM_PATH;
     priv->ext.version  = SND_PCM_EXTPLUG_VERSION;
-    priv->ext.name     = "USB Audio Global EQ";
+    priv->ext.name     = is_usb ? "USB Audio Global EQ" : "Built-in Audio Global EQ";
     priv->ext.callback = &usbeq_callback;
     priv->ext.private_data = priv;
 

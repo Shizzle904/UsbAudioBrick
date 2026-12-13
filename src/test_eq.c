@@ -99,6 +99,11 @@ static void test_json_roundtrip(void) {
     s.bands[3].freq_hz = 180.0f;
     s.bands[3].gain_db = -3.5f;
     s.bands[3].q = 2.2f;
+    /* Built-in EQ must remain completely independent from USB EQ */
+    s.builtin_eq.eq_enabled = 1;
+    s.builtin_eq.eq_mode = EQ_MODE_GEQ;
+    snprintf(s.builtin_eq.active_preset_id, sizeof(s.builtin_eq.active_preset_id), "vocal");
+    s.builtin_eq.bands[5].gain_db = 4.5f;
     assert(eq_save_settings_json(spath, &s) == 0);
     assert(eq_load_settings_json(spath, &s2) == 0);
     assert(s2.vol_curve == VOL_CURVE_FULL_DB);
@@ -107,6 +112,10 @@ static void test_json_roundtrip(void) {
     assert(fabsf(s2.bands[3].freq_hz - 180.0f) < 0.01f);
     assert(fabsf(s2.bands[3].gain_db + 3.5f) < 0.01f);
     assert(fabsf(s2.bands[3].q - 2.2f) < 0.01f);
+    assert(s2.builtin_eq.eq_enabled == 1);
+    assert(strcmp(s2.builtin_eq.active_preset_id, "vocal") == 0);
+    assert(fabsf(s2.builtin_eq.bands[5].gain_db - 4.5f) < 0.01f);
+    assert(fabsf(s2.builtin_eq.bands[3].gain_db) < 0.01f);
 
     EqPreset presets[USBEQ_MAX_PRESETS], loaded[USBEQ_MAX_PRESETS];
     int count = 0;

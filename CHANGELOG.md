@@ -3,6 +3,33 @@
 All notable changes to **UsbAudioBrick** are documented in this file.  
 This project adheres to [Semantic Versioning (SemVer)](https://semver.org/).
 
+## [2.0.0] - 2026-12-13
+
+### Major Architecture Upgrade
+- **内置声卡（Allwinner A133P `audiocodec`）24-bit 无损直通接管与全志硬件 MSB 对齐修复**：
+  - 实机定位全志 `sun50iw10-codec` 24-bit 硬件寄存器 `SUNXI_DAC_FIFOC [0x010] = 0x00004030`（`TX_FIFO_MODE = 00`）读取高 24 位 `TXDATA[31:8]`，而标准 ALSA `S24_LE` 位于低 24 位 `[23:0]` 导致 `-48.16 dB` 衰减无声的底层怪癖。
+  - `libasound_module_pcm_usbeq.so` 正式放行内置 `audiocodec`，新增 `SND_PCM_FORMAT_S24_LE` 64-bit 交错立体声快速路径，并对 `audiocodec` 直连 `hw` 的 `S24_LE`（旁路与 EQ 启用态）自动执行无损 `<< 8` 左对齐写回 `TXDATA[31:8]`，实现真正满幅 0 dBFS、零 bit 损失的 24-bit `44.1 / 48 / 96 / 192 kHz` 独占直通（`44.1 kHz` 精确锁相 `22.5792 MHz` 0 ppm 独立 PLL 时钟）。
+- **USB DAC 与内置声卡「设备绑定独立全局 EQ」**：
+  - 采用双隔离共享内存：`/tmp/usbeq_params.bin`（USB DAC，维持 `USBEQ_ABI_VER = 1` 完整前向兼容）与 `/tmp/usbeq_builtin_params.bin`（内置 `audiocodec`，强制禁用软件音量降级以避免与系统 `keymon` 冲突）。
+  - `settings.json` 在保留顶层 USB EQ 配置的同时新增独立 `"builtin_eq"` 节点，两个设备的 EQ 开关、10 段曲线、GEQ/PEQ 模式与预设记忆完全隔离、互不覆盖。
+  - `usbaudio_ui` 新增「当前编辑目标（USB DAC / 内置声卡）」自动识别与一键切换（控制页、`Menu` 弹窗或预设页 `R2`），试听音源跟随当前编辑目标设备，未接 USB DAC 时「DAC 详情」页展示内置声卡实时 `hw_params` 与能力参数。
+- **非自制播放器全局 64-bit EQ（`PlaybackDmix` 上游挂载）**：
+  - `daemon.sh install_eq` 在 `/etc/asound.conf` 中新增 `pcm.!Playback` 接管（`plug → usbeq(audiocodec) → softvol → PlaybackDmix`），使 RetroArch、模拟器、Ports 与系统应用无需独占即可享受系统级 10 段 64-bit EQ 且杜绝双重 EQ；安装插件升级为 `.tmp` + `mv -f` 原子替换。
+- **3.5mm 耳机孔只读实时监听**：
+  - `usbaudio_daemon` 只读监听 `Audio Jack`（`/dev/input/event2`，严禁 `EVIOCGRAB` 以不干扰原厂喇叭/耳机自动切换），向 `/tmp/usbaudio_state.json` 增补 `builtin_card_index`、`builtin_rates`、`builtin_formats`、`hp_plugged`、`builtin_eq_enabled` 与 `builtin_dmix_eq_hooked`，供 **`SonataBrick >= v1.3.0`** 与 **`KikoeruBrick >= v1.6.0`** 联动调用。
+
+---
+
+## [1.2.0] - 2026-12-12
+
+### Added & Fixed
+- 全声卡顺序兼容（冷启动 `card 0` + 热插拔 `card 1`）与 `libshmvar.so` 系统音量双向同步。
+- USB DAC / 线控 HID 实体按键捕获（音量键 + `PLAY/PAUSE` 1x/2x/3x 多击联动播放器）。
+- ALSA EQ 插件 `S32_LE / S24_3LE` 无降级链接、原生 DSD 透传及 `/tmp/usbaudio_usbdsd.lock` 协同。
+- UAC2 Raw DSD 描述符解析与 DAC 详情页 DSD64~256 精准档位展示。
+
+---
+
 ## [1.1.0] - 2026-12-02
 
 ### Added
