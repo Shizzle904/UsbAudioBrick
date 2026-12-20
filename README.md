@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **本仓库已归档，停止维护。** UsbAudioBrick 已并入 [BrickToDAP](https://github.com/Shizzle904/BrickToDAP)，后续更新只在那里发布。BrickToDAP 目前只提供整合覆盖包，独立 APP 打包未验证。这里的代码和历史 release 保持原样。
+>
+> **Archived and no longer maintained.** UsbAudioBrick is now part of [BrickToDAP](https://github.com/Shizzle904/BrickToDAP). Only an integrated overlay is released there; standalone app packaging is unverified. The code and past releases here stay as they are.
+
 # UsbAudioBrick — Trimui Brick (Stock OS) Type-C 音频音量同步与系统级 10 段 ALSA EQ
 
 专为 **Trimui Brick 原厂系统（Stock OS）** 打造的轻量级 Type-C / USB DAC 音频增强工具，由三部分组成：
